@@ -14,9 +14,12 @@ import shutil
 import datetime
 import html
 import hashlib
+import io
+import zipfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
-from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks, Query
+from bs4 import BeautifulSoup
+from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks, Query, File, Form, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -47,6 +50,469 @@ logger = logging.getLogger("website_builder.api")
 logger.setLevel(logging.DEBUG)
 
 FREE_PAGE_LIMIT = 10
+MAX_IMPORT_BYTES = 120 * 1024 * 1024
+MAX_IMPORT_FILES = 5000
+MAX_ZIP_MEMBER_BYTES = 30 * 1024 * 1024
+ALLOWED_IMPORT_FILE_EXTENSIONS = {
+    ".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".txt", ".md",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp4", ".webm", ".ogg", ".mp3", ".wav", ".m4a",
+}
+
+_INLINE_SCRIPT_TYPES = {
+    "",
+    "text/javascript",
+    "application/javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "module",
+}
+
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp"}
+_CSS_EXTENSIONS = {".css"}
+_JS_EXTENSIONS = {".js", ".mjs", ".cjs", ".map"}
+_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg"}
+_VIDEO_EXTENSIONS = {".mp4", ".webm", ".ogg"}
+_MISC_ASSET_DIR = "assets/files"
+
+
+def _slugify_site_folder(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value or "").strip().lower())
+    slug = re.sub(r"-+", "-", slug).strip("-._")
+    return slug[:90] if slug else "website"
+
+
+def _output_staging_root() -> Path:
+    return (Path(settings.OUTPUT_DIR) / "staging").resolve()
+
+
+def _is_path_within(parent: Path, child: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_import_staging_dir(site: dict) -> Path:
+    local_path = str((site or {}).get("local_path") or "").strip()
+    staging_root = _output_staging_root()
+    staging_root.mkdir(parents=True, exist_ok=True)
+
+    if local_path:
+        candidate = Path(local_path).resolve()
+        if _is_path_within(staging_root, candidate):
+            return candidate
+
+    name_slug = _slugify_site_folder(site.get("name") or "website")
+    website_id = str(site.get("website_id") or "")
+    fallback = staging_root / f"{name_slug}-{website_id[:8]}"
+    return fallback.resolve()
+
+
+def _normalize_import_entry_path(raw_path: Optional[str], fallback_name: str = "index.html") -> str:
+    value = str(raw_path or "").strip().replace("\\", "/").lstrip("/")
+    parts = [p for p in value.split("/") if p and p not in (".", "..")]
+    value = "/".join(parts)
+    if not value:
+        value = fallback_name
+    if not value.lower().endswith((".html", ".htm")):
+        value += ".html"
+    return value
+
+
+def _ensure_staging_layout_dirs(site_root: Path) -> None:
+    for sub in (STAGING_CONTRACT.pages_dir, *STAGING_CONTRACT.asset_dirs().values()):
+        (site_root / sub).mkdir(parents=True, exist_ok=True)
+
+
+def _clear_directory_contents(root: Path) -> None:
+    if not root.exists():
+        return
+    for child in root.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _apply_basic_html_standards(raw_html: str) -> str:
+    html_text = str(raw_html or "")
+    charset_tag = '<meta charset="utf-8">'
+    viewport_tag = '<meta name="viewport" content="width=device-width, initial-scale=1">'
+
+    if re.search(r"<head\b", html_text, flags=re.IGNORECASE):
+        if not re.search(r"<meta\s+charset=", html_text, flags=re.IGNORECASE):
+            html_text = re.sub(r"<head\b[^>]*>", lambda m: m.group(0) + charset_tag, html_text, count=1, flags=re.IGNORECASE)
+        if not re.search(r"<meta\s+name=[\"']viewport[\"']", html_text, flags=re.IGNORECASE):
+            html_text = re.sub(r"<head\b[^>]*>", lambda m: m.group(0) + viewport_tag, html_text, count=1, flags=re.IGNORECASE)
+    else:
+        head_block = f"<head>{charset_tag}{viewport_tag}</head>"
+        if re.search(r"<html\b[^>]*>", html_text, flags=re.IGNORECASE):
+            html_text = re.sub(r"<html\b[^>]*>", lambda m: m.group(0) + head_block, html_text, count=1, flags=re.IGNORECASE)
+        else:
+            html_text = f"<!doctype html><html>{head_block}<body>{html_text}</body></html>"
+
+    if not re.search(r"<!doctype\s+html>", html_text, flags=re.IGNORECASE):
+        html_text = "<!doctype html>\n" + html_text
+    return html_text
+
+
+def _asset_folder_for_path(rel_path: str) -> str:
+    ext = Path(rel_path).suffix.lower()
+    if ext in _CSS_EXTENSIONS:
+        return STAGING_CONTRACT.css_dir
+    if ext in {".js", ".mjs", ".cjs"}:
+        return STAGING_CONTRACT.js_dir
+    if ext in _IMAGE_EXTENSIONS:
+        return STAGING_CONTRACT.images_dir
+    if ext in _AUDIO_EXTENSIONS:
+        return STAGING_CONTRACT.audio_dir
+    if ext in _VIDEO_EXTENSIONS:
+        return STAGING_CONTRACT.video_dir
+    return _MISC_ASSET_DIR
+
+
+def _is_local_asset_ref(ref: str) -> bool:
+    value = str(ref or "").strip()
+    if not value:
+        return False
+    lowered = value.lower()
+    return not (
+        lowered.startswith(("http://", "https://", "//", "data:", "mailto:", "tel:", "javascript:"))
+        or lowered.startswith("#")
+    )
+
+
+def _normalize_import_ref(ref: str) -> Optional[str]:
+    value = str(ref or "").strip()
+    if not _is_local_asset_ref(value):
+        return None
+    parsed = urlparse(value)
+    path = str(parsed.path or "").replace("\\", "/").lstrip("/")
+    parts = [part for part in path.split("/") if part and part not in (".", "..")]
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
+def _asset_rel_target(source_rel: str) -> str:
+    if source_rel.startswith("assets/"):
+        return source_rel
+    parts = [part for part in source_rel.split("/") if part]
+    if len(parts) > 1 and parts[0].lower() in {"css", "js", "images", "img", "media", "audio", "video", "fonts", "scripts", "styles", "files", "static"}:
+        parts = parts[1:]
+    relative_path = "/".join(parts) if parts else Path(source_rel).name
+    return f"{_asset_folder_for_path(source_rel)}/{relative_path}"
+
+
+def _copy_import_asset(site_root: Path, source_rel: str) -> Optional[str]:
+    normalized = _normalize_import_ref(source_rel)
+    if not normalized:
+        return None
+    source_path = (site_root / normalized).resolve()
+    if not _is_path_within(site_root, source_path) or not source_path.exists() or not source_path.is_file():
+        return None
+    target_rel = _asset_rel_target(normalized)
+    target_path = (site_root / target_rel).resolve()
+    if not _is_path_within(site_root, target_path):
+        return None
+    if target_path != source_path:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_path, target_path)
+    return target_path.relative_to(site_root).as_posix()
+
+
+def _relative_asset_ref(from_file: Path, target_rel: str, site_root: Path) -> str:
+    target = (site_root / target_rel).resolve()
+    return os.path.relpath(target, from_file.parent).replace("\\", "/")
+
+
+def _write_inline_asset(site_root: Path, html_rel_path: str, kind: str, suffix: str, content: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(html_rel_path).stem or "inline").strip("-._") or "inline"
+    asset_dir = STAGING_CONTRACT.css_dir if kind == "css" else STAGING_CONTRACT.js_dir
+    base_name = f"{stem}-inline-{kind}"
+    candidate = Path(asset_dir) / f"{base_name}{suffix}"
+    counter = 2
+    while (site_root / candidate).exists():
+        candidate = Path(asset_dir) / f"{base_name}-{counter}{suffix}"
+        counter += 1
+    target = site_root / candidate
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return candidate.as_posix()
+
+
+def _rewrite_css_imports(site_root: Path, css_rel_path: str) -> bool:
+    css_file = site_root / css_rel_path
+    if not css_file.exists():
+        return False
+    try:
+        css_text = css_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+    changed = False
+
+    def _replace_url(match: re.Match) -> str:
+        nonlocal changed
+        raw_ref = match.group(1).strip().strip('"\'')
+        if not _is_local_asset_ref(raw_ref):
+            return match.group(0)
+        copied_rel = _copy_import_asset(site_root, raw_ref)
+        if not copied_rel:
+            return match.group(0)
+        changed = True
+        return f"url('{_relative_asset_ref(css_file, copied_rel, site_root)}')"
+
+    def _replace_import(match: re.Match) -> str:
+        nonlocal changed
+        raw_ref = match.group(1).strip().strip('"\'')
+        if not _is_local_asset_ref(raw_ref):
+            return match.group(0)
+        copied_rel = _copy_import_asset(site_root, raw_ref)
+        if not copied_rel:
+            return match.group(0)
+        changed = True
+        return f"@import url('{_relative_asset_ref(css_file, copied_rel, site_root)}')"
+
+    updated = re.sub(r"url\(([^)]+)\)", _replace_url, css_text, flags=re.IGNORECASE)
+    updated = re.sub(r"@import\s+(?:url\()?(?:['\"])?([^'\")\s;]+)(?:['\"])?\)?", _replace_import, updated, flags=re.IGNORECASE)
+
+    if changed and updated != css_text:
+        css_file.write_text(updated, encoding="utf-8")
+    return changed
+
+
+def _rewrite_html_imports(site_root: Path, html_rel_path: str) -> List[str]:
+    html_file = site_root / html_rel_path
+    if not html_file.exists():
+        return []
+    try:
+        html_text = html_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    created_assets: List[str] = []
+    inline_style_idx = 0
+    inline_script_idx = 0
+
+    for tag in list(soup.find_all(True)):
+        if tag.name == "style":
+            style_text = tag.get_text("", strip=False)
+            if not style_text.strip():
+                continue
+            inline_style_idx += 1
+            css_rel = _write_inline_asset(site_root, html_rel_path, "css", ".css", style_text)
+            created_assets.append(css_rel)
+            _rewrite_css_imports(site_root, css_rel)
+            replacement = soup.new_tag("link", rel="stylesheet", href=_relative_asset_ref(html_file, css_rel, site_root))
+            for attr, value in list(tag.attrs.items()):
+                if attr not in {"type"}:
+                    replacement.attrs.setdefault(attr, value)
+            tag.replace_with(replacement)
+            continue
+
+        if tag.name == "script" and not tag.get("src"):
+            script_type = str(tag.get("type") or "").strip().lower()
+            if script_type not in _INLINE_SCRIPT_TYPES:
+                continue
+            script_text = tag.get_text("", strip=False)
+            if not script_text.strip():
+                continue
+            inline_script_idx += 1
+            js_rel = _write_inline_asset(site_root, html_rel_path, "js", ".js", script_text)
+            created_assets.append(js_rel)
+            replacement = soup.new_tag("script", src=_relative_asset_ref(html_file, js_rel, site_root))
+            for attr, value in list(tag.attrs.items()):
+                if attr not in {"src"}:
+                    replacement.attrs.setdefault(attr, value)
+            if script_type:
+                replacement["type"] = script_type
+            tag.replace_with(replacement)
+            continue
+
+        if tag.name == "link":
+            href = tag.get("href")
+            if not href or not _is_local_asset_ref(href):
+                continue
+            rel_tokens = {str(value).lower() for value in (tag.get("rel") or [])}
+            href_path = _normalize_import_ref(href)
+            if not href_path:
+                continue
+            if Path(href_path).suffix.lower() not in _CSS_EXTENSIONS | _IMAGE_EXTENSIONS | {".ico", ".svg", ".woff", ".woff2", ".ttf", ".otf", ".eot"} and "stylesheet" not in rel_tokens and "icon" not in rel_tokens and "preload" not in rel_tokens:
+                continue
+            copied_rel = _copy_import_asset(site_root, href_path)
+            if not copied_rel:
+                continue
+            created_assets.append(copied_rel)
+            tag["href"] = _relative_asset_ref(html_file, copied_rel, site_root)
+            continue
+
+        for attr in ("src", "poster", "data"):
+            ref = tag.get(attr)
+            if not ref or not _is_local_asset_ref(ref):
+                continue
+            ref_path = _normalize_import_ref(ref)
+            if not ref_path:
+                continue
+            if Path(ref_path).suffix.lower() not in _IMAGE_EXTENSIONS | _AUDIO_EXTENSIONS | _VIDEO_EXTENSIONS | _JS_EXTENSIONS | _CSS_EXTENSIONS | {".woff", ".woff2", ".ttf", ".otf", ".eot", ".json", ".txt", ".md"}:
+                continue
+            copied_rel = _copy_import_asset(site_root, ref_path)
+            if not copied_rel:
+                continue
+            created_assets.append(copied_rel)
+            tag[attr] = _relative_asset_ref(html_file, copied_rel, site_root)
+
+    updated_html = str(soup)
+    if updated_html and updated_html != html_text:
+        html_file.write_text(_apply_basic_html_standards(updated_html), encoding="utf-8")
+
+    if html_file.suffix.lower() in {".html", ".htm"}:
+        try:
+            html_file.write_text(_apply_basic_html_standards(html_file.read_text(encoding="utf-8", errors="ignore")), encoding="utf-8")
+        except OSError:
+            pass
+
+    return created_assets
+
+
+def _normalize_imported_assets(site_root: Path, imported_artifacts: List[str]) -> List[str]:
+    artifacts = list(dict.fromkeys(imported_artifacts))
+    artifact_set = set(artifacts)
+
+    html_files = [rel for rel in artifacts if rel.lower().endswith((".html", ".htm"))]
+    for html_rel in html_files:
+        created = _rewrite_html_imports(site_root, html_rel)
+        for rel in created:
+            if rel not in artifact_set:
+                artifact_set.add(rel)
+                artifacts.append(rel)
+
+    css_files = [rel for rel in artifacts if rel.lower().endswith(".css")]
+    for css_rel in css_files:
+        if _rewrite_css_imports(site_root, css_rel):
+            if css_rel not in artifact_set:
+                artifact_set.add(css_rel)
+                artifacts.append(css_rel)
+
+    return artifacts
+
+
+def _decode_uploaded_text(raw: bytes) -> str:
+    for enc in ("utf-8", "utf-8-sig", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _safe_zip_candidate(name: str) -> bool:
+    norm = str(name or "").replace("\\", "/").lstrip("/")
+    if not norm or norm.startswith("__MACOSX/") or norm.endswith(".DS_Store"):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    return True
+
+
+def _zip_common_root(file_names: List[str]) -> str:
+    if not file_names:
+        return ""
+    first_parts = [p for p in file_names[0].split("/") if p]
+    if not first_parts:
+        return ""
+    candidate = first_parts[0]
+    if not candidate:
+        return ""
+    for name in file_names:
+        parts = [p for p in name.split("/") if p]
+        if len(parts) < 2 or parts[0] != candidate:
+            return ""
+    return candidate
+
+
+def _extract_zip_into_staging(raw_zip: bytes, site_root: Path) -> List[str]:
+    extracted: List[str] = []
+    total_files = 0
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        infos = []
+        for zi in zf.infolist():
+            if zi.is_dir():
+                continue
+            if not _safe_zip_candidate(zi.filename):
+                raise HTTPException(status_code=400, detail=f"Unsafe ZIP path: {zi.filename}")
+            infos.append(zi)
+        if not infos:
+            raise HTTPException(status_code=400, detail="ZIP has no importable files")
+
+        top_root = _zip_common_root([zi.filename.replace("\\", "/").lstrip("/") for zi in infos])
+        top_prefix = f"{top_root}/" if top_root else ""
+
+        for zi in infos:
+            total_files += 1
+            if total_files > MAX_IMPORT_FILES:
+                raise HTTPException(status_code=413, detail="ZIP contains too many files")
+
+            rel_name = zi.filename.replace("\\", "/").lstrip("/")
+            if top_prefix and rel_name.startswith(top_prefix):
+                rel_name = rel_name[len(top_prefix):]
+            rel_name = rel_name.lstrip("/")
+            if not rel_name:
+                continue
+
+            ext = Path(rel_name).suffix.lower()
+            if ext and ext not in ALLOWED_IMPORT_FILE_EXTENSIONS:
+                continue
+            if zi.file_size > MAX_ZIP_MEMBER_BYTES:
+                raise HTTPException(status_code=413, detail=f"ZIP entry too large: {rel_name}")
+
+            rel_parts = [p for p in rel_name.split("/") if p]
+            if any(p in (".", "..") for p in rel_parts):
+                raise HTTPException(status_code=400, detail=f"Unsafe ZIP path: {rel_name}")
+
+            target = (site_root / "/".join(rel_parts)).resolve()
+            if not _is_path_within(site_root, target):
+                raise HTTPException(status_code=400, detail=f"ZIP path escapes staging root: {rel_name}")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = zf.read(zi)
+            target.write_bytes(data)
+            extracted.append(target.relative_to(site_root).as_posix())
+
+    return extracted
+
+
+def _choose_import_entry(artifacts: List[str], requested_entry: Optional[str] = None) -> str:
+    if requested_entry:
+        wanted = _normalize_import_entry_path(requested_entry)
+        if wanted in artifacts:
+            return wanted
+        raise HTTPException(status_code=422, detail=f"Requested entry file not found: {wanted}")
+
+    html_files = [a for a in artifacts if a.lower().endswith((".html", ".htm"))]
+    if not html_files:
+        raise HTTPException(status_code=422, detail="No HTML file found in import package")
+
+    for candidate in ("index.html", "index.htm"):
+        if candidate in html_files:
+            return candidate
+
+    root_html = [h for h in html_files if "/" not in h]
+    if len(root_html) == 1:
+        return root_html[0]
+    if len(html_files) == 1:
+        return html_files[0]
+
+    raise HTTPException(
+        status_code=422,
+        detail="Multiple HTML files found and no index.html present. Provide entry_path.",
+    )
 
 
 def _reference_quality_metrics(scraped: dict) -> dict:
@@ -83,6 +549,19 @@ def _safe_json_loads(raw: Optional[str], default):
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         logger.debug("Failed to decode JSON payload in website_builder helper: %s", exc)
         return default
+
+
+def _normalize_context_text(value: Any, fallback: str = "") -> str:
+    if value is None:
+        return fallback
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, tuple, set)):
+        try:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
 
 
 def _staged_entry_file(local_path: str, entry_path: Optional[str] = None) -> str:
@@ -756,6 +1235,15 @@ class CreatePageFromTemplateRequest(BaseModel):
     expected_manifest_etag: Optional[str] = None
 
 
+class ImportPackageResult(BaseModel):
+    saved: bool
+    website_id: str
+    local_path: str
+    entry_path: str
+    imported_files: int
+    staging: dict
+
+
 ALLOWED_BUILD_MODES = {"combined", "agentic_only"}
 ALLOWED_OUTPUT_TARGETS = {"legacy", "react", "vue", "php"}
 
@@ -1229,12 +1717,20 @@ async def build_website_pages(
     if body.use_web_search:
         logger.info("[%s] 🌐 Running web search...", trace_id)
         t1 = time.time()
-        extra_context += "\n\n=== Web Research ===\n" + search_for_website_content(body.requirements)
+        web_context = _normalize_context_text(
+            search_for_website_content(body.requirements),
+            "No external content found for the provided topic.",
+        )
+        extra_context += "\n\n=== Web Research ===\n" + web_context
         logger.info("[%s] 🌐 Web search done in %.1fs", trace_id, time.time()-t1)
     if body.use_social_search:
         logger.info("[%s] 📱 Running social media search...", trace_id)
         t1 = time.time()
-        extra_context += "\n\n=== Social Media Trends ===\n" + social_context_for_topic(body.requirements)
+        social_context = _normalize_context_text(
+            social_context_for_topic(body.requirements),
+            "No social context found for the provided topic.",
+        )
+        extra_context += "\n\n=== Social Media Trends ===\n" + social_context
         logger.info("[%s] 📱 Social search done in %.1fs", trace_id, time.time()-t1)
 
     full_prompt = body.requirements + extra_context
@@ -1616,9 +2112,10 @@ async def build_status_stream(
 @router.get("/{website_id}/staged-html")
 async def get_staged_html(
     website_id: str,
+    entry_path: Optional[str] = None,
     current_user: dict = Depends(require_app_user_or_above),
 ):
-    """Return the raw HTML of the staged entry page plus artifact metadata."""
+    """Return the selected staged HTML page plus artifact metadata."""
     user_id = current_user["sub"]
     site = _fetch_visible_website(website_id, current_user, "local_path")
     if not site:
@@ -1627,9 +2124,10 @@ async def get_staged_html(
     if not local_path:
         raise HTTPException(status_code=404, detail="Website has not been built yet")
     manifest = _read_staged_manifest(local_path)
-    index_file = _staged_entry_file(local_path, manifest.get("entry_html"))
+    selected_entry = (entry_path or manifest.get("entry_html") or STAGING_CONTRACT.entry_html).strip().lstrip("/\\")
+    index_file = _staged_entry_file(local_path, selected_entry)
     if not os.path.isfile(index_file):
-        raise HTTPException(status_code=404, detail=f"{STAGING_CONTRACT.entry_html} not found in staging area")
+        raise HTTPException(status_code=404, detail=f"{selected_entry} not found in staging area")
     with open(index_file, "r", encoding="utf-8") as f:
         html = f.read()
     html_hash = _html_sha256(html)
@@ -1728,6 +2226,83 @@ async def set_staged_home_entry(
         (website_id,),
     )
     return {"saved": True, "staging": manifest}
+
+
+@router.post("/{website_id}/import-staging-package")
+async def import_staging_package(
+    website_id: str,
+    file: UploadFile = File(...),
+    entry_path: Optional[str] = Form(default=None),
+    current_user: dict = Depends(require_app_user_or_above),
+):
+    """Import a standalone HTML/HTM file or ZIP website package into staging."""
+    site = _fetch_visible_website(website_id, current_user, "website_id, name, local_path")
+    if not site:
+        raise HTTPException(status_code=404, detail="Website not found")
+
+    filename = str(file.filename or "").strip()
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".zip", ".html", ".htm"}:
+        raise HTTPException(status_code=400, detail="Only .zip, .html, or .htm files are supported")
+
+    payload = await file.read()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(payload) > MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds size limit")
+
+    site_root = _resolve_import_staging_dir(site)
+    staging_root = _output_staging_root()
+    if not _is_path_within(staging_root, site_root):
+        raise HTTPException(status_code=400, detail="Invalid staging directory")
+
+    site_root.mkdir(parents=True, exist_ok=True)
+    _ensure_staging_layout_dirs(site_root)
+
+    imported_artifacts: List[str] = []
+
+    if suffix in {".html", ".htm"}:
+        current_manifest = _read_staged_manifest(str(site_root))
+        fallback_entry = str(current_manifest.get("entry_html") or STAGING_CONTRACT.entry_html or "index.html")
+        target_entry = _normalize_import_entry_path(entry_path, fallback_name=fallback_entry)
+        html_text = _apply_basic_html_standards(_decode_uploaded_text(payload))
+        target_file = (site_root / target_entry).resolve()
+        if not _is_path_within(site_root, target_file):
+            raise HTTPException(status_code=400, detail="Invalid entry path")
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(html_text, encoding="utf-8")
+        imported_artifacts.append(target_file.relative_to(site_root).as_posix())
+    else:
+        _clear_directory_contents(site_root)
+        _ensure_staging_layout_dirs(site_root)
+        try:
+            imported_artifacts = _extract_zip_into_staging(payload, site_root)
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Invalid ZIP file")
+
+    if not imported_artifacts:
+        raise HTTPException(status_code=422, detail="No importable files found in package")
+
+    imported_artifacts = _normalize_imported_assets(site_root, imported_artifacts)
+
+    resolved_entry = _choose_import_entry(imported_artifacts, requested_entry=entry_path)
+    entry_file = site_root / resolved_entry
+    if not entry_file.exists():
+        raise HTTPException(status_code=422, detail="Resolved entry file is missing after import")
+
+    manifest = _write_staged_manifest(str(site_root), resolved_entry)
+    db.execute(
+        "UPDATE websites SET local_path = %s, build_status = 'staged', updated_at = CURRENT_TIMESTAMP() WHERE website_id = %s",
+        (str(site_root), website_id),
+    )
+    return ImportPackageResult(
+        saved=True,
+        website_id=website_id,
+        local_path=str(site_root),
+        entry_path=resolved_entry,
+        imported_files=len(imported_artifacts),
+        staging=manifest,
+    ).dict()
 
 
 @router.get("/{website_id}/page-templates")
@@ -2036,7 +2611,11 @@ async def update_website(website_id: str, body: UpdateWebsiteRequest,
         if not u or u.get("client_website_id") != website_id:
             raise HTTPException(status_code=403, detail="Clients can only edit their own website")
         site = db.fetchone("SELECT website_id FROM websites WHERE website_id = ?", (website_id,))
+    elif has_global_website_access(current_user):
+        # Superusers can edit any website
+        site = db.fetchone("SELECT website_id FROM websites WHERE website_id = ?", (website_id,))
     else:
+        # Regular app_users can only edit their own websites
         site = db.fetchone(
             "SELECT website_id FROM websites WHERE website_id = %s AND user_id = %s",
             (website_id, user_id),
@@ -2072,10 +2651,16 @@ async def update_website(website_id: str, body: UpdateWebsiteRequest,
 @router.delete("/{website_id}")
 async def delete_website(website_id: str, current_user: dict = Depends(require_app_user_or_above)):
     user_id = current_user["sub"]
-    site = db.fetchone(
-        "SELECT website_id FROM websites WHERE website_id = %s AND user_id = %s",
-        (website_id, user_id),
-    )
+
+    if has_global_website_access(current_user):
+        # Superusers can delete any website
+        site = db.fetchone("SELECT website_id FROM websites WHERE website_id = ?", (website_id,))
+    else:
+        # Regular users can only delete their own websites
+        site = db.fetchone(
+            "SELECT website_id FROM websites WHERE website_id = %s AND user_id = %s",
+            (website_id, user_id),
+        )
     if not site:
         raise HTTPException(status_code=404, detail="Website not found")
     db.execute("DELETE FROM websites WHERE website_id = %s", (website_id,))
