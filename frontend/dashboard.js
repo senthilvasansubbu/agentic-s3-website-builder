@@ -4316,6 +4316,7 @@ async function loadStagedSite(preselect, entryPathOverride = null) {
         if (frame.contentDocument) {
           _injectResponsiveEnhancements(frame.contentDocument);
           _ensureMediaCardCarouselRuntime(frame.contentDocument);
+          _ensureAdPanelRuntime(frame.contentDocument);
           frame.contentDocument.defaultView?.wbMediaCardCarouselInitAll?.(frame.contentDocument);
           _originalHTML = frame.contentDocument.documentElement.outerHTML;
           _historyStack = [];
@@ -4395,6 +4396,7 @@ function _restoreSnapshot(html) {
   doc.open();
   doc.write(html);
   doc.close();
+  _ensureAdPanelRuntime(doc);
   // Re-inject overlay after a tick so the DOM settles
   setTimeout(() => {
     if (stagingOverlayOn) _injectOverlay(doc);
@@ -4678,6 +4680,7 @@ const SEC_TEMPLATES = [
   { label: '❓ FAQ',            id: 'faq',            html: (id) => `<section id="${id}" data-wb-sec-template="faq" style="padding:80px 5%;background:#f9f7f4"><div style="max-width:800px;margin:0 auto;text-align:center"><h2 style="font-size:2rem;margin-bottom:32px">Frequently Asked Questions</h2><details style="background:#fff;border-radius:8px;padding:16px 20px;text-align:left;margin-bottom:10px"><summary style="font-weight:700;cursor:pointer">Question one?</summary><p style="margin-top:10px;color:#555">Answer goes here.</p></details><details style="background:#fff;border-radius:8px;padding:16px 20px;text-align:left;margin-bottom:10px"><summary style="font-weight:700;cursor:pointer">Question two?</summary><p style="margin-top:10px;color:#555">Answer goes here.</p></details></div></section>` },
   { label: '🖼 Gallery',        id: 'gallery',        html: (id) => `<section id="${id}" data-wb-sec-template="gallery" style="padding:80px 5%;background:#fff"><div style="max-width:1100px;margin:0 auto"><h2 style="text-align:center;font-size:2rem;margin-bottom:40px">Gallery</h2><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px"><img src="https://placehold.co/400x300" alt="" style="width:100%;border-radius:10px"><img src="https://placehold.co/400x300" alt="" style="width:100%;border-radius:10px"><img src="https://placehold.co/400x300" alt="" style="width:100%;border-radius:10px"><img src="https://placehold.co/400x300" alt="" style="width:100%;border-radius:10px"></div></div></section>` },
   { label: '🧩 Photo Mosaic Mix', id: 'photo-mosaic-mix', html: (id) => `<section id="${id}" data-wb-sec-template="photo-mosaic-mix" data-wb-collage="1" style="padding:80px 5%;background:#fff"><div style="max-width:1120px;margin:0 auto"><h2 style="text-align:center;font-size:2rem;margin-bottom:10px">Photo Mosaic Mix</h2><p style="text-align:center;color:#64748b;margin:0 0 24px">Blend multiple photos in one expressive collage with variable emphasis.</p><div data-wb-collage-grid="1" style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));grid-auto-rows:clamp(70px,9vw,110px);gap:10px"><figure data-wb-collage-item="1" data-wb-collage-weight="4" style="margin:0;grid-column:span 2;grid-row:span 2;border-radius:14px;overflow:hidden;background:#e2e8f0"><img src="https://picsum.photos/seed/${id}-a/920/740" alt="Mosaic highlight" style="width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block"></figure><figure data-wb-collage-item="1" data-wb-collage-weight="2" style="margin:0;grid-column:span 2;grid-row:span 1;border-radius:14px;overflow:hidden;background:#e2e8f0"><img src="https://picsum.photos/seed/${id}-b/920/700" alt="Mosaic frame" style="width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block"></figure><figure data-wb-collage-item="1" data-wb-collage-weight="3" style="margin:0;grid-column:span 1;grid-row:span 2;border-radius:14px;overflow:hidden;background:#e2e8f0"><img src="https://picsum.photos/seed/${id}-c/640/920" alt="Mosaic portrait" style="width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block"></figure><figure data-wb-collage-item="1" data-wb-collage-weight="1" style="margin:0;grid-column:span 1;grid-row:span 1;border-radius:14px;overflow:hidden;background:#e2e8f0"><img src="https://picsum.photos/seed/${id}-d/680/620" alt="Mosaic detail" style="width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block"></figure><figure data-wb-collage-item="1" data-wb-collage-weight="2" style="margin:0;grid-column:span 2;grid-row:span 1;border-radius:14px;overflow:hidden;background:#e2e8f0"><img src="https://picsum.photos/seed/${id}-e/920/680" alt="Mosaic landscape" style="width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block"></figure></div></div></section>` },
+  { label: '📢 Advertising Panel', id: 'advertising-panel', html: (id) => `<section id="${id}" data-wb-sec-template="advertising-panel" data-wb-ad-mode="fixed" data-wb-ad-duration="15" data-wb-ad-always="0" style="padding:48px 5%;background:#fff"><div class="wb-ad-panel" role="complementary" aria-label="Advertisement"><img src="https://picsum.photos/seed/${id}-ad/640/420" alt="Advertisement image"><div><span style="display:inline-block;font-size:.65rem;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:#64748b;margin-bottom:6px">Advertisement</span><h2 style="font-size:1.15rem;margin:0 0 4px">Your Promotion Headline</h2><p style="color:#475569;font-size:.92rem;line-height:1.5;margin:0 0 10px">A short message about your offer or service for your visitors.</p><a href="#" data-wb-ad-click="1" style="display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;font-size:.88rem">Learn more</a></div><button type="button" class="wb-ad-close" aria-label="Close advertisement">&times;</button></div></section>` },
 ];
 
 let _selectedTemplate = null;
@@ -5019,7 +5022,15 @@ function openSecEditor(idx) {
     let sectionBoxMeta = null;
     let sectionAnchorMeta = { target: el };
     const isMediaCardCarousel = _isMediaCardCarouselSection(el);
+    const isAdPanel = _isAdPanelSection(el);
     const isImageCollage = _isImageCollageSection(el);
+    const isStripSection = String(el.className || '').split(/\s+/).includes('strip');
+    const isElevenSection = String(el.className || '').split(/\s+/).includes('eleven');
+    const imageTargetForDetection = _findHeroImageTarget(el);
+    const textTargetForDetection = _findHeroTextTarget(el) || el;
+    const isImageTextSection = el.matches('[data-wb-sec-template="image-text"]') || (
+      !!imageTargetForDetection && !!textTargetForDetection && !isMediaCardCarousel && !isAdPanel && !isImageCollage && !isStripSection && !isElevenSection
+    );
     const isFooterSection = (
       String(el.tagName || '').toUpperCase() === 'FOOTER'
       || /footer/i.test(String(el.id || ''))
@@ -5377,6 +5388,15 @@ function openSecEditor(idx) {
           htmlChunks.push(_gridCarouselOptionsField({ enabled: autoEnabled, delaySec, styleKey, controlPos, controlsVisibility }));
         }
       }
+    }
+
+    // Advertising panel options (display mode, display time, display always)
+    if (isAdPanel) {
+      htmlChunks.push(_adPanelOptionsField({
+        mode: el.dataset.wbAdMode,
+        duration: el.dataset.wbAdDuration,
+        always: el.dataset.wbAdAlways === '1',
+      }));
     }
 
     // Image collage editor (order + weight + focus + media library)
@@ -8649,6 +8669,253 @@ function _gridCarouselOptionsField(init = {}) {
   </div>`;
 }
 
+/* ── Advertising panel: editor options, live apply, and page runtime ── */
+const AD_PANEL_DURATION_PRESETS = [10, 15, 30, 45, 60];
+const AD_PANEL_MIN_SEC = 5;
+const AD_PANEL_MAX_SEC = 600;
+
+const AD_PANEL_CSS = `
+section[data-wb-sec-template="advertising-panel"] { box-sizing: border-box; }
+section[data-wb-sec-template="advertising-panel"] .wb-ad-panel { position: relative; display: flex; align-items: center; gap: 16px; max-width: 1000px; margin: 0 auto; padding: 16px 44px 16px 16px; box-sizing: border-box; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; box-shadow: 0 10px 30px rgba(15,23,42,.12); }
+section[data-wb-sec-template="advertising-panel"] .wb-ad-panel img { width: 120px; height: 90px; object-fit: cover; border-radius: 10px; flex: 0 0 auto; }
+section[data-wb-sec-template="advertising-panel"] .wb-ad-close { position: absolute; top: 4px; right: 4px; width: 44px; height: 44px; border: 0; background: transparent; font-size: 22px; line-height: 1; color: #64748b; cursor: pointer; }
+section[data-wb-sec-template="advertising-panel"][data-wb-ad-always="1"] .wb-ad-close { display: none; }
+/* Floating look is driven by the attribute alone, so it is correct on first paint (before any script runs).
+   The editor adds .wb-ad-inline to keep ads in their section position while editing. */
+section[data-wb-sec-template="advertising-panel"][data-wb-ad-mode="floating"]:not(.wb-ad-inline) { position: fixed !important; right: 16px; bottom: 16px; left: auto; top: auto; width: min(380px, calc(100vw - 32px)); margin: 0 !important; padding: 0 !important; background: transparent !important; z-index: 2147483000; }
+section[data-wb-sec-template="advertising-panel"][data-wb-ad-mode="floating"]:not(.wb-ad-inline) .wb-ad-panel { flex-direction: column; align-items: stretch; max-width: none; }
+section[data-wb-sec-template="advertising-panel"][data-wb-ad-mode="floating"]:not(.wb-ad-inline) .wb-ad-panel img { width: 100%; height: 120px; }
+/* Short windows: drop the image so the card never needs its own scrollbar. */
+@media (max-height: 480px) {
+  section[data-wb-sec-template="advertising-panel"][data-wb-ad-mode="floating"]:not(.wb-ad-inline) .wb-ad-panel img { display: none; }
+}
+.wb-ad-hidden { display: none !important; }
+@media (max-width: 640px) {
+  section[data-wb-sec-template="advertising-panel"] { padding-left: 3% !important; padding-right: 3% !important; }
+  section[data-wb-sec-template="advertising-panel"] .wb-ad-panel { flex-direction: column; align-items: stretch; padding: 12px 44px 12px 12px; }
+  section[data-wb-sec-template="advertising-panel"] .wb-ad-panel img { width: 100%; height: 150px; }
+  section[data-wb-sec-template="advertising-panel"][data-wb-ad-mode="floating"]:not(.wb-ad-inline) { left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom)); width: auto; }
+}
+`;
+
+function _isAdPanelSection(sectionEl) {
+  return !!sectionEl?.matches?.('[data-wb-sec-template="advertising-panel"]');
+}
+
+function _normalizeAdPanelDuration(value) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return 15;
+  return Math.max(AD_PANEL_MIN_SEC, Math.min(AD_PANEL_MAX_SEC, n));
+}
+
+function _adPanelDurationLabel(sec) {
+  return sec >= 60 && sec % 60 === 0 ? `${sec / 60} min` : `${sec} sec`;
+}
+
+function _adPanelDurationInput() {
+  return document.querySelector('#secEditorFields [data-fid="ad-duration"]');
+}
+
+function _adPanelPresetStyle(active) {
+  return `padding:6px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:.76rem;cursor:pointer;background:${active ? '#6366f1' : 'var(--bg)'};color:${active ? '#fff' : 'var(--text)'}`;
+}
+
+function _adPanelOptionsField(init = {}) {
+  const mode = init.mode === 'floating' ? 'floating' : 'fixed';
+  const always = !!init.always;
+  const duration = _normalizeAdPanelDuration(init.duration || 15);
+  const modeOpts = [
+    ['fixed', 'Fixed — between sections'],
+    ['floating', 'Floating — over the browser window'],
+  ].map(([k, l]) => `<option value="${k}"${mode === k ? ' selected' : ''}>${l}</option>`).join('');
+  const presetBtns = AD_PANEL_DURATION_PRESETS.map(sec =>
+    `<button type="button" data-fid="ad-preset" data-sec="${sec}" onclick="_setAdPanelDuration(${sec})"${always ? ' disabled' : ''} style="${_adPanelPresetStyle(sec === duration)}">${_adPanelDurationLabel(sec)}</button>`
+  ).join('');
+  return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px;margin:0 0 8px;background:var(--bg)">
+    <label style="font-size:.72rem;font-weight:700;color:var(--accent);display:block;margin-bottom:8px">📢 Advertising Panel</label>
+    <div style="margin-bottom:8px">
+      <label style="font-size:.72rem;color:var(--muted);display:block;margin-bottom:4px">Display mode</label>
+      <select data-fid="ad-mode" style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">${modeOpts}</select>
+    </div>
+    <label style="display:flex;align-items:center;gap:7px;font-size:.78rem;color:var(--text);margin-bottom:8px">
+      <input type="checkbox" data-fid="ad-always" ${always ? 'checked' : ''} onchange="_syncAdPanelControls()">
+      Display always (no time limit)
+    </label>
+    <div data-fid="ad-time-controls" style="opacity:${always ? '.45' : '1'}">
+      <label style="font-size:.72rem;color:var(--muted);display:block;margin-bottom:4px">Display time</label>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${presetBtns}</div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" data-fid="ad-dec" onclick="_stepAdPanelDuration(-1)"${always ? ' disabled' : ''} style="${_adPanelPresetStyle(false)}">−1s</button>
+        <input type="number" min="${AD_PANEL_MIN_SEC}" max="${AD_PANEL_MAX_SEC}" step="1" data-fid="ad-duration" value="${duration}"${always ? ' disabled' : ''} oninput="_syncAdPanelControls()"
+          style="width:82px;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">
+        <button type="button" data-fid="ad-inc" onclick="_stepAdPanelDuration(1)"${always ? ' disabled' : ''} style="${_adPanelPresetStyle(false)}">+1s</button>
+        <span style="font-size:.72rem;color:var(--muted)">seconds</span>
+      </div>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="_previewAdPanel()" style="margin-top:10px">▶ Preview on page</button>
+    <p style="margin:8px 0 0;font-size:.7rem;color:var(--muted);line-height:1.5">Floating ads sit in the corner of the window. Fixed ads sit in the page between sections. Unless “Display always” is on, the ad hides after the display time.</p>
+  </div>`;
+}
+
+function _syncAdPanelControls() {
+  const fieldsEl = document.getElementById('secEditorFields');
+  const durEl = _adPanelDurationInput();
+  if (!fieldsEl || !durEl) return;
+  const always = !!fieldsEl.querySelector('[data-fid="ad-always"]')?.checked;
+  const sec = _normalizeAdPanelDuration(durEl.value);
+  const wrap = fieldsEl.querySelector('[data-fid="ad-time-controls"]');
+  if (wrap) wrap.style.opacity = always ? '.45' : '1';
+  fieldsEl.querySelectorAll('[data-fid="ad-time-controls"] button, [data-fid="ad-duration"]').forEach(node => { node.disabled = always; });
+  fieldsEl.querySelectorAll('[data-fid="ad-preset"]').forEach(btn => {
+    btn.style.cssText = _adPanelPresetStyle(Number(btn.dataset.sec) === sec);
+  });
+}
+
+function _setAdPanelDuration(sec) {
+  const durEl = _adPanelDurationInput();
+  if (!durEl) return;
+  durEl.value = String(_normalizeAdPanelDuration(sec));
+  _syncAdPanelControls();
+}
+
+function _stepAdPanelDuration(delta) {
+  const durEl = _adPanelDurationInput();
+  if (!durEl) return;
+  _setAdPanelDuration(_normalizeAdPanelDuration(durEl.value) + delta);
+}
+
+function _applyAdPanelOptions(sectionEl, fieldsEl) {
+  const mode = fieldsEl.querySelector('[data-fid="ad-mode"]')?.value === 'floating' ? 'floating' : 'fixed';
+  const always = !!fieldsEl.querySelector('[data-fid="ad-always"]')?.checked;
+  const duration = _normalizeAdPanelDuration(fieldsEl.querySelector('[data-fid="ad-duration"]')?.value);
+  sectionEl.dataset.wbAdMode = mode;
+  sectionEl.dataset.wbAdAlways = always ? '1' : '0';
+  sectionEl.dataset.wbAdDuration = String(duration);
+}
+
+function _previewAdPanel() {
+  const frame = document.getElementById('stagingIframe');
+  const doc = frame?.contentDocument;
+  const fieldsEl = document.getElementById('secEditorFields');
+  // Resolve the section from the current preview document: undo/reset rewrite the DOM and detach these nodes.
+  const el = [stagingSections[activeSectionIndex]?.el, fieldsEl?._sectionEl].find(n => n?.isConnected && n.ownerDocument === doc);
+  if (!el || !_isAdPanelSection(el)) { toast('Reopen this section in the editor, then click Preview', false); return; }
+  _applyAdPanelOptions(el, fieldsEl);
+  _ensureAdPanelRuntime(doc);
+  // A floating ad is pinned to the bottom-right of the preview window, so bring that edge into view.
+  frame.scrollIntoView({ block: 'nearest' });
+  doc.defaultView?.wbAdPanelReplay?.(el);
+  const always = el.dataset.wbAdAlways === '1';
+  const floating = el.dataset.wbAdMode === 'floating';
+  toast(floating
+    ? (always ? 'Floating ad shown in the preview (display always)' : `Floating ad shown in the preview for ${el.dataset.wbAdDuration}s`)
+    : 'Fixed ad is shown in place between sections', true);
+}
+
+// Injects the ad CSS + runtime into a preview/staging document. Removes them when no ad sections remain,
+// so pages without an advertising panel are not changed.
+function _ensureAdPanelRuntime(doc) {
+  if (!doc?.defaultView) return;
+  doc.getElementById('__wb_ad_panel_runtime')?.remove();
+  doc.getElementById('__wb_ad_panel_style')?.remove();
+  if (!doc.querySelector('section[data-wb-sec-template="advertising-panel"]')) return;
+
+  const style = doc.createElement('style');
+  style.id = '__wb_ad_panel_style';
+  style.textContent = AD_PANEL_CSS;
+  (doc.head || doc.documentElement).appendChild(style);
+
+  // Flag must be set before the runtime executes: inside the editor, ads never auto-hide and nothing is tracked.
+  doc.defaultView.__wbAdPanelEditorMode = true;
+  const script = doc.createElement('script');
+  script.id = '__wb_ad_panel_runtime';
+  script.textContent = `(${_adPanelRuntime.toString()})();`;
+  doc.body.appendChild(script);
+}
+
+// Serializes the preview for saving without editor-only ad state, so the published page relies only on data attributes.
+function _adPanelSavedHtml(doc) {
+  const clone = doc.documentElement.cloneNode(true);
+  clone.querySelectorAll('section[data-wb-sec-template="advertising-panel"]').forEach(sec => {
+    sec.classList.remove('wb-ad-inline', 'wb-ad-hidden');
+  });
+  return clone.outerHTML;
+}
+
+// Runs on the published page (and re-runs in the editor with the editor flag). Self-contained on purpose:
+// it is serialized with toString() and saved into the page HTML, so it must not reference dashboard scope.
+function _adPanelRuntime() {
+  var win = window;
+  var SEL = 'section[data-wb-sec-template="advertising-panel"]';
+  var isEditor = function () { return !!win.__wbAdPanelEditorMode; };
+  (win.__wbAdPanelTimers || []).forEach(function (t) { clearTimeout(t); });
+  win.__wbAdPanelTimers = [];
+  var later = function (fn, ms) { win.__wbAdPanelTimers.push(setTimeout(fn, ms)); };
+  var seconds = function (sec) { return Math.max(5, Math.min(600, parseInt(sec.getAttribute('data-wb-ad-duration'), 10) || 15)); };
+  var applyMode = function (sec) {
+    // Editor keeps ads in their section position; the live page clears this so the CSS floating look applies.
+    sec.classList.toggle('wb-ad-inline', isEditor());
+  };
+  var track = function (name, sec, extra) {
+    if (isEditor()) return;
+    var detail = {
+      event: name,
+      adId: sec.id || '',
+      mode: sec.getAttribute('data-wb-ad-mode') || 'fixed',
+      page: location.pathname,
+      at: Date.now()
+    };
+    Object.keys(extra || {}).forEach(function (k) { detail[k] = extra[k]; });
+    (win.__wbAdEvents = win.__wbAdEvents || []).push(detail);
+    document.dispatchEvent(new CustomEvent('wb:ad', { detail: detail }));
+    var url = sec.getAttribute('data-wb-ad-track-url');
+    if (url && navigator.sendBeacon) navigator.sendBeacon(url, JSON.stringify(detail));
+  };
+  var hide = function (sec, reason) {
+    if (isEditor() || sec.classList.contains('wb-ad-hidden')) return;
+    sec.classList.add('wb-ad-hidden');
+    track('hide', sec, { reason: reason, shownMs: Date.now() - (sec._wbAdShownAt || Date.now()) });
+  };
+  var show = function (sec) {
+    sec.classList.remove('wb-ad-hidden');
+    sec._wbAdShownAt = Date.now();
+    track('impression', sec, {});
+    if (sec.getAttribute('data-wb-ad-always') !== '1') later(function () { hide(sec, 'timeout'); }, seconds(sec) * 1000);
+  };
+
+  // Editor "Preview on page": shows a floating ad for its display time without auto-hiding the saved section.
+  win.wbAdPanelReplay = function (sec) {
+    if (!isEditor() || !sec) return;
+    win.__wbAdPanelTimers.forEach(function (t) { clearTimeout(t); });
+    win.__wbAdPanelTimers = [];
+    sec.classList.remove('wb-ad-hidden');
+    sec.classList.remove('wb-ad-inline');
+    if (sec.getAttribute('data-wb-ad-always') !== '1') later(function () { sec.classList.add('wb-ad-inline'); }, seconds(sec) * 1000);
+  };
+
+  document.querySelectorAll(SEL).forEach(function (sec) {
+    applyMode(sec);
+    if (isEditor()) {
+      sec.classList.remove('wb-ad-hidden');
+      return;
+    }
+    show(sec);
+  });
+
+  if (isEditor()) return;
+  document.addEventListener('click', function (ev) {
+    if (isEditor() || !ev.target || !ev.target.closest) return;
+    var sec = ev.target.closest(SEL);
+    if (!sec) return;
+    if (ev.target.closest('.wb-ad-close')) {
+      ev.preventDefault();
+      hide(sec, 'closed');
+    } else if (ev.target.closest('.wb-ad-panel a')) {
+      track('click', sec, { href: ev.target.closest('a').getAttribute('href') || '' });
+    }
+  });
+}
+
 function _normalizeMediaCarouselControlPos(value) {
   const v = String(value || '').trim().toLowerCase();
   if (['bottom-center', 'top-center', 'side-overlay'].includes(v)) return v;
@@ -9615,6 +9882,14 @@ function applySecEdits() {
   const { el } = stagingSections[activeSectionIndex];
   const fieldsEl = document.getElementById('secEditorFields');
   const isMediaCardCarousel = _isMediaCardCarouselSection(el);
+  if (_isAdPanelSection(el)) {
+    _applyAdPanelOptions(el, fieldsEl);
+    _ensureAdPanelRuntime(doc);
+  }
+
+  // Remove legacy inline image-carousel runtime so v2 engine is always used.
+  doc.getElementById('__wb_inline_img_carousel_script')?.remove();
+  doc.getElementById('__wb_inline_img_carousel_style')?.remove();
 
   // Rebuild editable element lists from the section.
   // Prefer the exact targets captured when opening the editor so field order stays stable.
@@ -10653,6 +10928,7 @@ function stagingRefresh() {
       if (frame.contentDocument) {
         _injectResponsiveEnhancements(frame.contentDocument);
         _ensureMediaCardCarouselRuntime(frame.contentDocument);
+        _ensureAdPanelRuntime(frame.contentDocument);
         frame.contentDocument.defaultView?.wbMediaCardCarouselInitAll?.(frame.contentDocument);
         loadStagingMetadataFromPreview();
       }
@@ -10831,7 +11107,7 @@ async function saveStaged() {
   doc.querySelectorAll('.__wb_hi').forEach(n => { n.style.outline = ''; n.classList.remove('__wb_hi'); });
   // Remove browser extension injected elements (Grammarly, etc.)
   doc.querySelectorAll('grammarly-desktop-integration, #PING_IFRAME_FORM_DETECTION, [id^="PING_"], [data-grammarly-shadow-root]').forEach(n => n.remove());
-  const html = doc.documentElement.outerHTML;
+  const html = _adPanelSavedHtml(doc);
   if (!html.trim()) { toast('Nothing in preview to save', false); return; }
 
   const btn = document.getElementById('stagingSaveBtn');
