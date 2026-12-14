@@ -226,6 +226,7 @@ function _systemDialogConfig({ icon = '', title = 'Confirm', msg = '', okLabel =
   document.getElementById('confirmIcon').textContent = icon;
   document.getElementById('confirmTitle').textContent = title;
   const msgEl = document.getElementById('confirmMsg');
+  msgEl.style.whiteSpace = 'pre-line';
   msgEl.textContent = msg;
 
   const okBtn = document.getElementById('confirmOkBtn');
@@ -4206,13 +4207,7 @@ async function loadStagingWebsites() {
   if (!sel) return;
   const cur = sel.value;
   sel.innerHTML = '<option value="">— Choose a website —</option>';
-  const eligible = sites.filter(s => {
-    const buildStatus = _normStatus(s.build_status);
-    const status = _normStatus(s.status);
-    return Boolean(s.local_path) ||
-      ['built', 'staged', 'live', 'published'].includes(buildStatus) ||
-      ['built', 'staged', 'live', 'published'].includes(status);
-  });
+  const eligible = sites.filter(() => true);
   eligible.forEach(w => {
     const state = _normStatus(w.build_status) || _normStatus(w.status) || 'draft';
     const label = `${w.name || w.website_id} · ${state}`;
@@ -4220,7 +4215,7 @@ async function loadStagingWebsites() {
   });
 
   if (!eligible.length) {
-    document.getElementById('stagingStatusBar').textContent = 'No staged or built websites found for this account.';
+    document.getElementById('stagingStatusBar').textContent = 'No websites found for this account.';
   }
 
   if (!cur) {
@@ -4262,7 +4257,9 @@ async function loadStagedSite(preselect, entryPathOverride = null) {
 
   let staging = null;
   try {
-    const stagedRes = await apiFetch(`/websites/${id}/staged-html`);
+    const requestedEntry = String(entryPathOverride || '').trim().replace(/^\/+/, '');
+    const entryQuery = requestedEntry ? `?entry_path=${encodeURIComponent(requestedEntry)}` : '';
+    const stagedRes = await apiFetch(`/websites/${id}/staged-html${entryQuery}`);
     staging = stagedRes && stagedRes.staging ? stagedRes.staging : null;
     currentStagingHtmlHash = String(stagedRes?.html_hash || '').trim();
     currentStagingManifestEtag = String(stagedRes?.staging?.manifest_etag || '').trim();
@@ -4351,7 +4348,7 @@ async function loadStagedSite(preselect, entryPathOverride = null) {
   }
 
   // Enable controls
-  ['stagingEditBtn', 'stagingFontBtn', 'stagingMetaBtn', 'stagingMediaBtn', 'stagingAddSecBtn', 'stagingUndoBtn', 'stagingResetBtn', 'stagingPopoutBtn', 'stagingRefreshBtn', 'stagingSaveBtn', 'stagingGoLiveBtn', 'stagingAnchorBtn', 'stagingAddPageBtn', 'stagingSetHomeBtn'].forEach(btnId => {
+  ['stagingImportBtn', 'stagingEditBtn', 'stagingFontBtn', 'stagingMetaBtn', 'stagingMediaBtn', 'stagingAddSecBtn', 'stagingUndoBtn', 'stagingResetBtn', 'stagingPopoutBtn', 'stagingRefreshBtn', 'stagingSaveBtn', 'stagingGoLiveBtn', 'stagingAnchorBtn', 'stagingAddPageBtn', 'stagingSetHomeBtn'].forEach(btnId => {
     const btn = document.getElementById(btnId);
     if (btn) btn.disabled = false;
   });
@@ -4359,6 +4356,89 @@ async function loadStagedSite(preselect, entryPathOverride = null) {
   if (pageSel) pageSel.disabled = false;
 
   // iframe src is already set above; no need to preload HTML separately
+}
+
+function triggerStagingImportPicker() {
+  const selected = document.getElementById('stagingSiteSelect')?.value || stagedWebsiteId;
+  if (!selected) {
+    toast('Select a website first, then import your HTML/ZIP package.', false);
+    return;
+  }
+  const picker = document.getElementById('stagingImportInput');
+  if (!picker) {
+    toast('Import control is unavailable on this page.', false);
+    return;
+  }
+  picker.value = '';
+  picker.click();
+}
+
+async function handleStagingImportSelected(event) {
+  const file = event?.target?.files?.[0];
+  if (!file) return;
+
+  const websiteId = document.getElementById('stagingSiteSelect')?.value || stagedWebsiteId;
+  if (!websiteId) {
+    toast('Select a website first, then try import again.', false);
+    return;
+  }
+
+  const name = String(file.name || '').toLowerCase();
+  if (!(name.endsWith('.zip') || name.endsWith('.html') || name.endsWith('.htm'))) {
+    toast('Only .zip, .html, or .htm files are supported.', false);
+    return;
+  }
+
+  const btn = document.getElementById('stagingImportBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '📦 Importing...';
+  }
+
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    if (name.endsWith('.html') || name.endsWith('.htm')) {
+      form.append('entry_path', currentStagingEntryPath || document.getElementById('stagingPageSelect')?.value || 'index.html');
+    }
+
+    const res = await fetch(`${API}/websites/${websiteId}/import-staging-package`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+      cache: 'no-store',
+    });
+
+    if (res.status === 401) {
+      logout();
+      return;
+    }
+
+    if (!res.ok) {
+      let detail = `Import failed (HTTP ${res.status})`;
+      try {
+        const err = await res.json();
+        detail = String(err?.detail || detail);
+      } catch (_) {}
+      toast(detail, false);
+      return;
+    }
+
+    const body = await res.json();
+    const importedCount = Number(body?.imported_files || 0);
+    toast(`Imported ${importedCount} file(s) into staging.`);
+
+    await loadAllSites();
+    await loadStagingWebsites();
+    await loadStagedSite(websiteId, body?.entry_path || null);
+  } catch (err) {
+    toast(String(err?.message || 'Import failed due to network error.'), false);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '📦 Import HTML/ZIP';
+    }
+  }
 }
 
 // ── Staging overlay & visual section editor ────────────────────────────────
@@ -4437,7 +4517,7 @@ function _injectOverlay(doc) {
   });
 
   // Query ALL structural elements in a single call so they come back in DOM order
-  const LABEL_MAP = { NAV: 'Navigation / Menu', HEADER: 'Header', SECTION: 'Section', FOOTER: 'Footer' };
+  const LABEL_MAP = { NAV: 'Navigation / Menu', HEADER: 'Header', SECTION: 'Section', FOOTER: 'Footer', DIV: 'Top Bar' };
 
   const slugify = (value) => String(value || '')
     .toLowerCase()
@@ -4465,10 +4545,16 @@ function _injectOverlay(doc) {
   stagingSections = [];
   let idx = 0;
 
-  doc.querySelectorAll('nav, header, section, footer').forEach(el => {
+  doc.querySelectorAll('.topbar, .strip, .eleven, nav, header, section, footer').forEach(el => {
     // Skip elements that are nested inside another tracked element
-    if (el.closest('nav, header, section, footer') !== el) return;
-    const label = LABEL_MAP[el.tagName] || 'Section';
+    if (el.closest('.topbar, .strip, .eleven, nav, header, section, footer') !== el) return;
+    const label = el.classList.contains('topbar')
+      ? 'Top Bar'
+      : (el.classList.contains('strip')
+        ? 'Trust Strip'
+        : (el.classList.contains('eleven')
+          ? 'Eleven Walls Strip'
+          : (LABEL_MAP[el.tagName] || 'Section')));
     // Ensure every section has a stable anchor target for menu links.
     const id = ensureSectionId(el, idx + 1, label);
     const anchor = id ? `#${id}` : '';
@@ -4646,8 +4732,8 @@ function _confirmDeleteSection() {
   const s = stagingSections[idx];
 
   const structural = Array.from(
-    frame.contentDocument.querySelectorAll('nav, header, section, footer')
-  ).filter(el => el.closest('nav, header, section, footer') === el);
+    frame.contentDocument.querySelectorAll('.topbar, .strip, .eleven, nav, header, section, footer')
+  ).filter(el => el.closest('.topbar, .strip, .eleven, nav, header, section, footer') === el);
 
   let targetEl = null;
   if (s && s.el && s.el.isConnected) {
@@ -4671,7 +4757,7 @@ function _confirmDeleteSection() {
 /* ── Section templates for the Add Section modal ── */
 const SEC_TEMPLATES = [
   { label: '📝 Text / Content', id: 'text-content', html: (id) => `<section id="${id}" data-wb-sec-template="text-content" style="padding:80px 5%;background:#fff"><div style="max-width:900px;margin:0 auto;text-align:center"><h2 style="font-size:2rem;margin-bottom:16px">Section Heading</h2><p style="font-size:1.05rem;line-height:1.8;color:#555">Add your content here. Click ✏️ to edit this section.</p></div></section>` },
-  { label: '🖼 Image + Text',   id: 'image-text',   html: (id) => `<section id="${id}" data-wb-sec-template="image-text" style="padding:80px 5%;background:#f9f7f4"><div style="max-width:1100px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:center"><div><h2 style="font-size:1.8rem;margin-bottom:16px">Heading</h2><p style="font-size:1rem;line-height:1.8;color:#555">Your description goes here.</p></div><img src="https://placehold.co/600x400" alt="" style="width:100%;border-radius:12px"></div></section>` },
+  { label: '🖼 Image + Text',   id: 'image-text',   html: (id) => `<section id="${id}" data-wb-sec-template="image-text" data-wb-image-wrap="0" data-wb-image-position="middle" style="padding:80px 5%;background:#f9f7f4"><div class="wb-image-text-frame" style="max-width:1100px;margin:0 auto;display:block;overflow:hidden"><div class="wb-image-text-copy"><h2 style="font-size:1.8rem;margin-bottom:16px">Heading</h2><p style="font-size:1rem;line-height:1.8;color:#555">Your description goes here.</p></div><img class="wb-image-text-img" src="https://placehold.co/600x400" alt="" style="width:42%;max-width:520px;border-radius:12px;float:left;margin:0 26px 18px 0;display:block"></div></section>` },
   { label: '🃏 Cards / Grid',   id: 'cards-grid',   html: (id) => `<section id="${id}" data-wb-sec-template="cards-grid" style="padding:80px 5%;background:#fff"><div style="max-width:1100px;margin:0 auto"><h2 style="text-align:center;font-size:2rem;margin-bottom:40px">Our Offerings</h2><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:24px"><div style="background:#f5f3ef;border-radius:12px;padding:28px;text-align:center"><h3 style="margin-bottom:10px">Card One</h3><p style="color:#666;font-size:.95rem">Description.</p></div><div style="background:#f5f3ef;border-radius:12px;padding:28px;text-align:center"><h3 style="margin-bottom:10px">Card Two</h3><p style="color:#666;font-size:.95rem">Description.</p></div><div style="background:#f5f3ef;border-radius:12px;padding:28px;text-align:center"><h3 style="margin-bottom:10px">Card Three</h3><p style="color:#666;font-size:.95rem">Description.</p></div></div></div></section>` },
   { label: '🖼 Media Card Carousel', id: 'media-card-carousel', html: (id) => `<section id="${id}" data-wb-sec-template="media-card-carousel" style="padding:80px 5%;background:#fff"><div style="max-width:1160px;margin:0 auto"><h2 style="text-align:center;font-size:2rem;margin-bottom:12px">Media Showcase</h2><p style="text-align:center;color:#64748b;margin:0 0 24px">Horizontal media cards with aligned image sizing and bottom carousel controls.</p><div style="display:grid;grid-auto-flow:column;grid-auto-columns:minmax(230px,270px);gap:16px;overflow-x:hidden;scroll-snap-type:x mandatory;padding-bottom:8px;scrollbar-width:none"><article id="${id}-item-1" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-1/640/420" alt="Media item 1" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight One</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article><article id="${id}-item-2" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-2/640/420" alt="Media item 2" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight Two</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article><article id="${id}-item-3" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-3/640/420" alt="Media item 3" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight Three</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article><article id="${id}-item-4" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-4/640/420" alt="Media item 4" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight Four</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article><article id="${id}-item-5" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-5/640/420" alt="Media item 5" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight Five</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article><article id="${id}-item-6" style="scroll-snap-align:start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:12px"><img src="https://picsum.photos/seed/${id}-6/640/420" alt="Media item 6" style="width:100%;height:clamp(170px,22vw,260px);object-fit:cover;border-radius:10px"><h3 style="margin:12px 0 6px;font-size:1.05rem">Featured Highlight Six</h3><p style="margin:0;color:#475569;font-size:.92rem;line-height:1.55">Short description for this media card and supporting context.</p></article></div><div style="display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px"><a href="#${id}-item-1" aria-label="Scroll left" style="display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border:1px solid #cbd5e1;border-radius:999px;text-decoration:none;color:#0f172a">◀</a><a href="#${id}-item-1" aria-label="Slide 1" style="width:9px;height:9px;background:#2563eb;border-radius:999px;display:inline-block"></a><a href="#${id}-item-2" aria-label="Slide 2" style="width:9px;height:9px;background:#94a3b8;border-radius:999px;display:inline-block"></a><a href="#${id}-item-3" aria-label="Slide 3" style="width:9px;height:9px;background:#94a3b8;border-radius:999px;display:inline-block"></a><a href="#${id}-item-4" aria-label="Slide 4" style="width:9px;height:9px;background:#94a3b8;border-radius:999px;display:inline-block"></a><a href="#${id}-item-5" aria-label="Slide 5" style="width:9px;height:9px;background:#94a3b8;border-radius:999px;display:inline-block"></a><a href="#${id}-item-6" aria-label="Slide 6" style="width:9px;height:9px;background:#94a3b8;border-radius:999px;display:inline-block"></a><a href="#${id}-item-6" aria-label="Scroll right" style="display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border:1px solid #cbd5e1;border-radius:999px;text-decoration:none;color:#0f172a">▶</a></div></div></section>` },
   { label: '📬 Contact Form',  id: 'contact-form',  html: (id) => `<section id="${id}" data-wb-sec-template="contact-form" style="padding:80px 5%;background:#f9f7f4"><div style="max-width:600px;margin:0 auto;text-align:center"><h2 style="font-size:2rem;margin-bottom:24px">Get In Touch</h2><form onsubmit="return false" style="display:flex;flex-direction:column;gap:14px;text-align:left"><input type="text" placeholder="Your name" style="padding:12px 16px;border:1.5px solid #ddd;border-radius:8px;font-size:1rem"><input type="email" placeholder="Email address" style="padding:12px 16px;border:1.5px solid #ddd;border-radius:8px;font-size:1rem"><textarea placeholder="Your message" rows="4" style="padding:12px 16px;border:1.5px solid #ddd;border-radius:8px;font-size:1rem;resize:vertical"></textarea><button type="submit" style="padding:13px;background:#6366f1;color:#fff;border:none;border-radius:8px;font-size:1rem;font-weight:700;cursor:pointer">Send Message</button></form></div></section>` },
@@ -4919,6 +5005,7 @@ function openSecEditor(idx) {
           hoverEnabled: false,
           hoverBgColor: '#374151',
           hoverTextColor: '#ffffff',
+          actionMode: 'same',
         };
       }
       const cs = iframeView.getComputedStyle(domEl);
@@ -4934,12 +5021,30 @@ function openSecEditor(idx) {
         hoverEnabled: false,
         hoverBgColor: _shadeHex(bgHex, -18),
         hoverTextColor: textHex,
+        actionMode: (domEl?.dataset?.wbClickEnabled === '1' && ['popup', 'newtab', 'same'].includes(String(domEl?.dataset?.wbClickMode || '').trim()))
+          ? String(domEl.dataset.wbClickMode).trim()
+          : (String(domEl.getAttribute('target') || '').trim() === '_blank' ? 'newtab' : 'same'),
       };
     }
 
     function _imgAnimInit(domEl) {
       const mode = domEl?.dataset?.wbImgAnim || 'none';
-      return { mode };
+      const carouselUrls = _parseInlineImageCarouselUrls(String(domEl?.dataset?.wbImgCarouselUrls || ''));
+      const carouselEnabled = String(domEl?.dataset?.wbImgCarousel || '').toLowerCase() === 'on' && carouselUrls.length > 1;
+      const carouselAuto = carouselEnabled && String(domEl?.dataset?.wbImgCarouselAuto || '').toLowerCase() === 'on';
+      const carouselDelayMs = _clampInlineImageCarouselDelayMs(
+        (Number(domEl?.dataset?.wbImgCarouselDelayMs || 0) / 1000) || 5,
+        5000,
+      );
+      return {
+        mode,
+        carousel: {
+          enabled: carouselEnabled,
+          urls: carouselUrls,
+          auto: carouselAuto,
+          delayMs: carouselDelayMs,
+        },
+      };
     }
 
     function _clickInit(domEl) {
@@ -5042,6 +5147,82 @@ function openSecEditor(idx) {
     }
     const _imgFidToEl = new Map();
 
+    if (isMediaCardCarousel) {
+      htmlChunks.push(_editorUsageGuideField('How To Edit This Section', [
+        'Use Main Headline and Intro Paragraph to update the left hero text.',
+        'Use Cards / Right Panel Content to edit the visual card text on the right side.',
+        'Click Apply to Preview, then Save Changes to persist.',
+      ]));
+    } else if (isImageCollage) {
+      htmlChunks.push(_editorUsageGuideField('How To Edit This Section', [
+        'Use heading and paragraph fields for copy updates.',
+        'Use collage cards below to change image order, focus, and captions.',
+        'Click Apply to Preview, then Save Changes to persist.',
+      ]));
+    } else if (isFooterSection) {
+      htmlChunks.push(_editorUsageGuideField('How To Edit This Footer', [
+        'Use the footer text field to edit the copyright line or footer message.',
+        'Use footer link fields to edit Privacy, Terms, Accessibility, and other footer links.',
+        'Click Apply to Preview, then Save Changes to persist.',
+      ]));
+    } else {
+      htmlChunks.push(_editorUsageGuideField('How To Edit This Section', [
+        'Use heading and paragraph fields for section copy changes.',
+        'Use button/link and media fields for actions and visuals.',
+        'Click Apply to Preview, then Save Changes to persist.',
+      ]));
+    }
+
+    if (String(el.className || '').split(/\s+/).includes('topbar')) {
+      const topBarStatusEl = el.querySelector('.pulse') || el;
+      fieldIdx++;
+      const topBarFid = `txt-${fieldIdx}`;
+      htmlChunks.push('<div style="border-top:1px dashed var(--border);padding-top:10px;margin-top:4px"><label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:4px">🔝 Top Bar</label><div style="font-size:.72rem;color:var(--muted);margin-bottom:8px">This is the thin status strip above the main navigation.</div></div>');
+      htmlChunks.push(_textField(fieldIdx, 'Top Bar Status Line', _textWithoutEditorBadges(topBarStatusEl), topBarFid, _elInit(topBarStatusEl)));
+    }
+
+    if (isStripSection) {
+      const leadEl = el.querySelector('.lead');
+      const badgeEls = [...el.querySelectorAll('.badge')];
+      const stripMeta = { leadEl: leadEl || null, leadFid: '', badgeEls: [], badgeFids: [] };
+      htmlChunks.push('<div style="border-top:1px dashed var(--border);padding-top:10px;margin-top:6px"><label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:4px">🏷 Trust Strip</label><div style="font-size:.72rem;color:var(--muted);margin-bottom:8px">Edit the trust badges and aligned-with line shown between the hero and the 11 walls block.</div></div>');
+      if (leadEl) {
+        fieldIdx++;
+        const fid = `strip-lead-${fieldIdx}`;
+        htmlChunks.push(_textField(fieldIdx, 'Trust Line', _stripUtilityText(leadEl), fid, _elInit(leadEl)));
+        stripMeta.leadFid = fid;
+      }
+      badgeEls.forEach((badgeEl, badgeIdx) => {
+        fieldIdx++;
+        const fid = `strip-badge-${badgeIdx + 1}-${fieldIdx}`;
+        htmlChunks.push(_textField(fieldIdx, `Trust Badge ${badgeIdx + 1}`, _stripUtilityText(badgeEl), fid, _elInit(badgeEl)));
+        stripMeta.badgeEls.push(badgeEl);
+        stripMeta.badgeFids.push(fid);
+      });
+      fields._stripMeta = stripMeta;
+    }
+
+    if (isElevenSection) {
+      const titleEl = el.querySelector('.eleven-title');
+      const pillEls = [...el.querySelectorAll('.pill')];
+      const elevenMeta = { titleEl: titleEl || null, titleFid: '', pillEls: [], pillFids: [] };
+      htmlChunks.push('<div style="border-top:1px dashed var(--border);padding-top:10px;margin-top:6px"><label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:4px">🔢 Eleven Walls Strip</label><div style="font-size:.72rem;color:var(--muted);margin-bottom:8px">Edit the title and each wall pill in this block.</div></div>');
+      if (titleEl) {
+        fieldIdx++;
+        const fid = `eleven-title-${fieldIdx}`;
+        htmlChunks.push(_textField(fieldIdx, '11 Walls Title', _stripUtilityText(titleEl), fid, _elInit(titleEl)));
+        elevenMeta.titleFid = fid;
+      }
+      pillEls.forEach((pillEl, pillIdx) => {
+        fieldIdx++;
+        const fid = `eleven-pill-${pillIdx + 1}-${fieldIdx}`;
+        htmlChunks.push(_textField(fieldIdx, `Wall Pill ${pillIdx + 1}`, _pillText(pillEl), fid, _elInit(pillEl)));
+        elevenMeta.pillEls.push(pillEl);
+        elevenMeta.pillFids.push(fid);
+      });
+      fields._elevenMeta = elevenMeta;
+    }
+
     // Metadata to store on fields after single innerHTML set
     let brandEl = null, brandFid = '';
 
@@ -5079,7 +5260,15 @@ function openSecEditor(idx) {
     const _headingStartField = fieldIdx + 1;
     _headingEls.forEach(h => {
       fieldIdx++;
-      const headingTag = isMediaCardCarousel ? 'Carousel Title' : h.tagName;
+      const headingTag = isMediaCardCarousel
+        ? 'Main Headline (Hero)'
+        : (h.tagName === 'H1'
+          ? 'Main Headline'
+          : (h.tagName === 'H2'
+            ? 'Section Heading'
+            : (h.tagName === 'H3'
+              ? 'Subheading'
+              : 'Small Heading')));
       htmlChunks.push(_textField(fieldIdx, headingTag, h.innerText.trim(), `txt-${fieldIdx}`, _elInit(h), { clickable: true, clickInit: _clickInit(h) }));
     });
 
@@ -5146,10 +5335,10 @@ function openSecEditor(idx) {
       parts.forEach((partText, partIndex) => {
         fieldIdx++;
         const paraTag = isMediaCardCarousel
-          ? 'Carousel Subtitle'
+          ? 'Intro Paragraph (Hero)'
           : (isFooterSection
             ? 'Footer Text'
-            : (parts.length > 1 ? `Paragraph ${partIndex + 1}` : 'Paragraph'));
+            : (parts.length > 1 ? `Body Paragraph ${partIndex + 1}` : 'Body Paragraph'));
         const fid = `para-${fieldIdx}`;
         htmlChunks.push(_textareaField(fieldIdx, paraTag, String(partText || '').slice(0, 600), fid, _elInit(p)));
         _paraEntries.push({ el: p, fid, parts, partIndex, isSplit: parts.length > 1 });
@@ -5158,15 +5347,16 @@ function openSecEditor(idx) {
 
     // Nav links / anchor texts — collect anchor refs before any innerHTML write
     const _linkFidToAnchor = new Map();
-    if (!isMediaCardCarousel && !isImageCollage && !isFooterSection) {
+    if (!isMediaCardCarousel && !isImageCollage) {
       el.querySelectorAll('a').forEach((a) => {
         if (String(a?.dataset?.wbMediaType || '').toLowerCase() === 'social') return;
+        if (!_isPrimaryMenuAnchor(a, el, label)) return;
         const text = (a.textContent || '').trim();
         const href = a.getAttribute('href') || '';
         if (!text || text.length > 60) return;
         fieldIdx++;
         const fid = `link-${fieldIdx}`;
-        htmlChunks.push(_linkField(fieldIdx, 'Link', text, href, fid, _linkInit(a)));
+        htmlChunks.push(_linkField(fieldIdx, isFooterSection ? 'Footer Link' : 'Button / Link', text, href, fid, _linkInit(a)));
         _linkFidToAnchor.set(fid, a);
       });
     }
@@ -5206,23 +5396,29 @@ function openSecEditor(idx) {
     let align = 'center';
 
     if (!isMediaCardCarousel && !isImageCollage) {
-      // Section layout controls (available for standard sections)
-      const textTarget = _findHeroTextTarget(el) || el;
-      const imageTarget = _findHeroImageTarget(el);
+      // Section layout controls (available for standard sections, including imported/custom image+text sections)
+      const textTarget = textTargetForDetection || el;
+      const imageTarget = imageTargetForDetection || null;
       const textCs = textTarget ? iframeView.getComputedStyle(textTarget) : null;
       const rawAlign = textTarget ? (textTarget.style.textAlign || textCs.textAlign || 'left') : 'left';
       const rawV = textTarget ? (textTarget.dataset.wbValign || textTarget.style.justifyContent || textCs.justifyContent || 'flex-start') : 'flex-start';
       const vAlign = String(rawV).includes('center') ? 'center' : (String(rawV).includes('end') ? 'bottom' : 'top');
       const layoutMode = textTarget ? (textTarget.dataset.wbLayoutMode || 'preserve') : 'preserve';
+      const wrapImage = el.dataset.wbImageWrap === '1' || (el.querySelector('.wb-image-text-img') && el.querySelector('.wb-image-text-frame') && el.querySelector('.wb-image-text-frame').dataset.wbImageWrap === '1');
+      const imagePosition = el.dataset.wbImagePosition || (el.querySelector('.wb-image-text-frame') ? el.querySelector('.wb-image-text-frame').dataset.wbImagePosition : 'middle');
       const imageCs = imageTarget ? iframeView.getComputedStyle(imageTarget) : null;
       const showImage = imageTarget ? ((imageTarget.style.display || imageCs.display) !== 'none') : false;
-      htmlChunks.push(_heroLayoutField({
-        showImage,
-        hasImage: !!imageTarget,
-        textAlign: rawAlign,
-        vAlign,
-        layoutMode,
-      }));
+      if (isImageTextSection || (!isStripSection && !isElevenSection && !isFooterSection)) {
+        htmlChunks.push(_heroLayoutField({
+          showImage,
+          hasImage: !!imageTarget,
+          textAlign: rawAlign,
+          vAlign,
+          layoutMode,
+          wrapImage,
+          imagePosition,
+        }));
+      }
       heroMeta = { textTarget, imageTarget, sectionEl: el };
 
       // Section box controls
@@ -5286,7 +5482,7 @@ function openSecEditor(idx) {
     }
 
     // Generic grid/card item editing (for repeated info cards)
-    const gridCandidates = isImageCollage
+    const gridCandidates = (isImageCollage || isStripSection || isElevenSection)
       ? []
       : (isMediaCardCarousel
       ? [_findMediaCardCarouselContainer(el)].filter(Boolean)
@@ -5360,7 +5556,7 @@ function openSecEditor(idx) {
       if (items.length >= 2) {
         gridMeta = { container: best.c, items, isMediaCarousel: isMediaCardCarousel };
         const showImageFields = isMediaCardCarousel || items.some(item => !!item.imageEl);
-        htmlChunks.push('<div style="border-top:1px dashed var(--border);padding-top:10px;margin-top:6px"><label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:8px">🔳 Grid / Card Content</label></div>');
+        htmlChunks.push('<div style="border-top:1px dashed var(--border);padding-top:10px;margin-top:6px"><label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:4px">🔳 Cards / Right Panel Content</label><div style="font-size:.72rem;color:var(--muted);margin-bottom:8px">These fields edit card or right-panel text, not the main headline.</div></div>');
         items.forEach((item, idx2) => {
           htmlChunks.push(_gridCardEditor(idx2, {
             title: item.title,
@@ -5506,6 +5702,18 @@ function openSecEditor(idx) {
     fields._paraEntries  = _paraEntries;
     fields._paraStart    = _paraStartField;
 
+    // Stamp direct field-to-node bindings so Apply targets remain stable.
+    const textFieldDivs = [...fields.querySelectorAll('[data-type="text"]')];
+    textFieldDivs.forEach((div, i) => {
+      div._domEl = _headingEls[i] || null;
+    });
+    const paraFieldDivs = [...fields.querySelectorAll('[data-type="para"]')];
+    paraFieldDivs.forEach((div, i) => {
+      const entry = _paraEntries[i] || null;
+      div._domEl = entry?.el || null;
+      div._paraPartIndex = Number(entry?.partIndex || 0);
+    });
+
     // Stamp _anchorEl on each link field div
     const _anchorElsList = [];
     _linkFidToAnchor.forEach((anchor, fid) => {
@@ -5516,6 +5724,16 @@ function openSecEditor(idx) {
       }
     });
     fields._anchorEls = _anchorElsList;
+    if (_isNavigationLikeSection(el, label) && _anchorElsList.length) {
+      const firstA = _anchorElsList[0];
+      const firstWrap = (firstA.parentElement && firstA.parentElement.tagName === 'LI') ? firstA.parentElement : firstA;
+      const parent = firstWrap.parentNode;
+      fields._linkInsertParent = parent || null;
+      fields._linkInsertAsListItem = !!(parent && (parent.tagName === 'UL' || parent.tagName === 'OL'));
+    } else {
+      fields._linkInsertParent = null;
+      fields._linkInsertAsListItem = false;
+    }
     fields._allianceMeta = allianceMeta;
     fields._gridMeta = gridMeta;
     fields._collageMeta = collageMeta;
@@ -5957,6 +6175,80 @@ function _renderImageMediaPreviewHtml(mediaType = 'image', src = '', label = '',
   </div>`;
 }
 
+function _parseInlineImageCarouselUrls(raw = '') {
+  return String(raw || '')
+    .split(/\r?\n|\|\||,/)
+    .map((s) => _normalizeStagingAssetUrl(String(s || '').trim()))
+    .filter(Boolean)
+    .filter((v, i, arr) => arr.indexOf(v) === i);
+}
+
+function _clampInlineImageCarouselDelayMs(rawValue, fallbackMs = 5000) {
+  const parsed = parseFloat(String(rawValue ?? '').trim());
+  const ms = Number.isFinite(parsed) ? Math.round(parsed * 1000) : fallbackMs;
+  return Math.max(1000, Math.min(120000, ms));
+}
+
+function _toggleImageCarouselField(fid) {
+  const typeEl = document.querySelector(`select[data-fid="${fid}-media-type"]`);
+  const wrapEl = document.querySelector(`[data-fid="${fid}-carousel-wrap"]`);
+  const enabledEl = document.querySelector(`input[data-fid="${fid}-carousel-enabled"]`);
+  const urlsEl = document.querySelector(`textarea[data-fid="${fid}-carousel-urls"]`);
+  const addBtn = document.querySelector(`button[data-fid="${fid}-carousel-add-src"]`);
+  const autoEl = document.querySelector(`input[data-fid="${fid}-carousel-auto"]`);
+  const delayEl = document.querySelector(`input[data-fid="${fid}-carousel-delay"]`);
+  const mediaType = String(typeEl?.value || 'image').toLowerCase();
+  const isImage = mediaType === 'image';
+
+  if (wrapEl) wrapEl.style.display = isImage ? '' : 'none';
+  if (enabledEl && !isImage) enabledEl.checked = false;
+
+  const enabled = !!enabledEl?.checked && isImage;
+  if (urlsEl) urlsEl.disabled = !enabled;
+  if (addBtn) addBtn.disabled = !isImage;
+  if (autoEl) {
+    autoEl.disabled = !enabled;
+    if (!enabled) autoEl.checked = false;
+  }
+  if (delayEl) {
+    const autoOn = !!autoEl?.checked && enabled;
+    delayEl.disabled = !autoOn;
+    if (!String(delayEl.value || '').trim()) delayEl.value = '5';
+  }
+}
+
+function addImageSourceToCarousel(fid, rawSource = '', opts = {}) {
+  const safeFid = String(fid || '').trim();
+  if (!safeFid) return;
+  const srcEl = document.querySelector(`input[data-fid="${safeFid}-src"]`);
+  const urlsEl = document.querySelector(`textarea[data-fid="${safeFid}-carousel-urls"]`);
+  const enabledEl = document.querySelector(`input[data-fid="${safeFid}-carousel-enabled"]`);
+  const typeEl = document.querySelector(`select[data-fid="${safeFid}-media-type"]`);
+  if (!srcEl || !urlsEl) return;
+  const mediaType = String(typeEl?.value || 'image').toLowerCase();
+  if (mediaType !== 'image') {
+    if (!opts?.silent) toast('Carousel source is supported only for image media type', false);
+    return;
+  }
+
+  const source = _normalizeStagingAssetUrl(String(rawSource || srcEl.value || '').trim());
+  if (!source) {
+    if (!opts?.silent) toast('Set image source first', false);
+    return;
+  }
+
+  const urls = _parseInlineImageCarouselUrls(urlsEl.value);
+  if (!urls.includes(source)) {
+    urls.push(source);
+    urlsEl.value = urls.join('\n');
+    if (!opts?.silent) toast('Image added to carousel list ✅');
+  } else if (!opts?.silent) {
+    toast('Image already exists in carousel list');
+  }
+  if (enabledEl) enabledEl.checked = true;
+  _toggleImageCarouselField(safeFid);
+}
+
 function _friendlyMediaSourceLabel(rawPath = '') {
   const norm = _normalizeStagingAssetUrl(rawPath || '');
   if (!norm) return '';
@@ -6021,6 +6313,7 @@ function _syncImageMediaFieldUI(fid) {
     animEl.disabled = disabled;
     animEl.style.opacity = disabled ? '.55' : '1';
   }
+  _toggleImageCarouselField(fid);
   _updateImageMediaPreview(fid);
 }
 
@@ -6337,6 +6630,10 @@ function _applySelectedMediaToImageField(media, fid) {
     }
   }
   _syncImageMediaFieldUI(safeFid);
+  if (mediaType === 'image') {
+    const carouselOn = !!document.querySelector(`input[data-fid="${safeFid}-carousel-enabled"]`)?.checked;
+    if (carouselOn) addImageSourceToCarousel(safeFid, srcVal, { silent: true });
+  }
   const gridMatch = safeFid.match(/^grid-(\d+)-image$/);
   if (gridMatch) {
     _updateGridImagePreview(safeFid);
@@ -6799,6 +7096,196 @@ function _applyImgAnimation(img, mode = 'none') {
   }
 }
 
+function _ensureInlineImageCarouselEngine(doc) {
+  if (!doc || !doc.head) return;
+  if (!doc.getElementById('__wb_inline_img_carousel_style_v2')) {
+    const style = doc.createElement('style');
+    style.id = '__wb_inline_img_carousel_style_v2';
+    style.textContent = `
+      .__wb_inline_img_car_wrap{position:relative;display:inline-block;max-width:100%}
+      .__wb_inline_img_car_wrap > img{display:block}
+      .__wb_inline_img_car_btn{
+        position:absolute;top:50%;transform:translateY(-50%);
+        width:34px;height:34px;border-radius:999px;border:1px solid rgba(255,255,255,.45);
+        background:rgba(7,12,22,.62);color:#fff;cursor:pointer;z-index:3;
+        display:flex;align-items:center;justify-content:center;
+        font-size:1.05rem;line-height:1;opacity:0;pointer-events:none;
+        transition:opacity .2s ease,background .2s ease,border-color .2s ease;
+        backdrop-filter:blur(2px);
+      }
+      .__wb_inline_img_car_btn.prev{left:10px}
+      .__wb_inline_img_car_btn.next{right:10px}
+      .__wb_inline_img_car_wrap:hover .__wb_inline_img_car_btn,
+      .__wb_inline_img_car_wrap:focus-within .__wb_inline_img_car_btn{
+        opacity:1;pointer-events:auto;
+      }
+      .__wb_inline_img_car_btn:hover{background:rgba(7,12,22,.82);border-color:rgba(255,255,255,.75)}
+      @media (hover:none), (pointer:coarse){
+        .__wb_inline_img_car_btn{opacity:.92;pointer-events:auto}
+      }
+    `;
+    doc.head.appendChild(style);
+  }
+
+  if (!doc.getElementById('__wb_inline_img_carousel_script_v2')) {
+    const script = doc.createElement('script');
+    script.id = '__wb_inline_img_carousel_script_v2';
+    script.textContent = `(function(){
+      function parseUrls(raw){
+        return String(raw || '')
+          .split(/\\r?\\n|\\|\\||,/)
+          .map(function(s){ return String(s || '').trim(); })
+          .filter(Boolean)
+          .filter(function(v, i, arr){ return arr.indexOf(v) === i; });
+      }
+      function unwrap(img){
+        if (!img) return;
+        var wrap = img.parentElement;
+        if (!wrap || !wrap.classList.contains('__wb_inline_img_car_wrap')) return;
+        if (wrap.__wbImgTimer) {
+          clearInterval(wrap.__wbImgTimer);
+          wrap.__wbImgTimer = null;
+        }
+        wrap.querySelectorAll('.__wb_inline_img_car_btn').forEach(function(btn){ btn.remove(); });
+        var p = wrap.parentNode;
+        if (!p) return;
+        p.insertBefore(img, wrap);
+        wrap.remove();
+      }
+      function ensure(img){
+        if (!img) return;
+        var enabled = String(img.dataset.wbImgCarousel || '').toLowerCase() === 'on';
+        var urls = parseUrls(img.dataset.wbImgCarouselUrls || '');
+        if (!enabled || urls.length < 2) { unwrap(img); return; }
+
+        function applyStableAspect(){
+          var ratio = parseFloat(img.dataset.wbImgCarouselAspect || '0');
+          if (!(ratio > 0)) {
+            var rect = img.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) ratio = rect.width / rect.height;
+            else if (img.naturalWidth > 0 && img.naturalHeight > 0) ratio = img.naturalWidth / img.naturalHeight;
+            if (ratio > 0) img.dataset.wbImgCarouselAspect = String(ratio);
+          }
+          if (ratio > 0) {
+            img.style.setProperty('aspect-ratio', String(ratio), 'important');
+            img.style.setProperty('width', '100%', 'important');
+            img.style.setProperty('height', 'auto', 'important');
+            img.style.setProperty('object-fit', 'cover', 'important');
+          }
+        }
+
+        function setSource(nextSrc){
+          img.setAttribute('src', nextSrc);
+          img.src = nextSrc;
+          if (img.complete) {
+            applyStableAspect();
+          } else {
+            img.addEventListener('load', applyStableAspect, { once: true });
+          }
+        }
+
+        var idx = parseInt(img.dataset.wbImgCarouselIndex || '0', 10);
+        if (!Number.isFinite(idx) || idx < 0) idx = 0;
+        idx = idx % urls.length;
+        if (img.getAttribute('src') !== urls[idx]) {
+          setSource(urls[idx]);
+        } else {
+          applyStableAspect();
+        }
+
+        var wrap = img.parentElement;
+        if (!wrap || !wrap.classList.contains('__wb_inline_img_car_wrap')) {
+          wrap = document.createElement('div');
+          wrap.className = '__wb_inline_img_car_wrap';
+          img.replaceWith(wrap);
+          wrap.appendChild(img);
+        }
+
+        var prev = wrap.querySelector('.__wb_inline_img_car_btn.prev');
+        var next = wrap.querySelector('.__wb_inline_img_car_btn.next');
+        if (!prev) {
+          prev = document.createElement('button');
+          prev.type = 'button';
+          prev.className = '__wb_inline_img_car_btn prev';
+          prev.setAttribute('aria-label', 'Previous image');
+          prev.innerHTML = '&#8249;';
+          wrap.appendChild(prev);
+        }
+        if (!next) {
+          next = document.createElement('button');
+          next.type = 'button';
+          next.className = '__wb_inline_img_car_btn next';
+          next.setAttribute('aria-label', 'Next image');
+          next.innerHTML = '&#8250;';
+          wrap.appendChild(next);
+        }
+
+        function move(step){
+          var list = parseUrls(img.dataset.wbImgCarouselUrls || '');
+          if (list.length < 2) return;
+          var cur = parseInt(img.dataset.wbImgCarouselIndex || '0', 10);
+          if (!Number.isFinite(cur) || cur < 0) cur = 0;
+          cur = (cur + step + list.length) % list.length;
+          img.dataset.wbImgCarouselIndex = String(cur);
+          setSource(list[cur]);
+        }
+
+        function stopAuto(){
+          if (wrap.__wbImgTimer) {
+            clearInterval(wrap.__wbImgTimer);
+            wrap.__wbImgTimer = null;
+          }
+        }
+
+        function startAuto(){
+          stopAuto();
+          var isAuto = String(img.dataset.wbImgCarouselAuto || '').toLowerCase() === 'on';
+          if (!isAuto) return;
+          var list = parseUrls(img.dataset.wbImgCarouselUrls || '');
+          if (list.length < 2) return;
+          var delay = parseInt(img.dataset.wbImgCarouselDelayMs || '5000', 10);
+          if (!Number.isFinite(delay) || delay < 1000) delay = 5000;
+          delay = Math.max(1000, Math.min(120000, delay));
+          wrap.__wbImgTimer = setInterval(function(){ move(1); }, delay);
+        }
+
+        prev.onclick = function(ev){
+          ev.preventDefault();
+          ev.stopPropagation();
+          move(-1);
+          startAuto();
+        };
+        next.onclick = function(ev){
+          ev.preventDefault();
+          ev.stopPropagation();
+          move(1);
+          startAuto();
+        };
+        startAuto();
+      }
+
+      function run(){
+        document.querySelectorAll('img[data-wb-media-type="image"]').forEach(ensure);
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run); else run();
+      window.__wbRefreshInlineImageCarousel = run;
+    })();`;
+    (doc.body || doc.head).appendChild(script);
+  }
+}
+
+function _resetInlineImageCarouselDom(node) {
+  if (!node || !node.parentElement) return node;
+  const wrap = node.parentElement;
+  if (!wrap.classList || !wrap.classList.contains('__wb_inline_img_car_wrap')) return node;
+  wrap.querySelectorAll('.__wb_inline_img_car_btn').forEach((btn) => btn.remove());
+  const parent = wrap.parentNode;
+  if (!parent) return node;
+  parent.insertBefore(node, wrap);
+  wrap.remove();
+  return node;
+}
+
 function _injectBgCarouselEngine(doc) {
   if (!doc || !doc.head) return;
   _ensureImageAnimationStyles(doc);
@@ -7206,6 +7693,61 @@ function _textField(idx, tag, val, fid, init = {}, opts = {}) {
   </div>`;
 }
 
+function _isBrandLikeAnchor(a, sectionEl) {
+  if (!a) return false;
+  if (a.querySelector('img')) return true;
+
+  const role = String(a.getAttribute('data-wb-role') || '').toLowerCase();
+  if (role.includes('brand') || role.includes('logo')) return true;
+
+  const cls = String(a.className || '').toLowerCase();
+  const id = String(a.id || '').toLowerCase();
+  const aria = String(a.getAttribute('aria-label') || '').toLowerCase();
+  const own = `${cls} ${id} ${aria}`;
+  if (/(^|\s)(brand|logo|site-title|navbar-brand)(\s|$)/.test(own)) return true;
+
+  const brandWrap = a.closest('.brand, .logo, .site-title, .navbar-brand, .navbar__brand, [class*="brand"], [class*="logo"]');
+  if (brandWrap) return true;
+
+  const logo = sectionEl ? _findSectionLogoTarget(sectionEl) : null;
+  if (logo && (a === logo || a.contains(logo) || logo.closest('a') === a)) return true;
+
+  return false;
+}
+
+function _isNavigationLikeSection(sectionEl, sectionLabel = '') {
+  const tag = String(sectionEl?.tagName || '').toLowerCase();
+  if (tag === 'nav') return true;
+  const id = String(sectionEl?.id || '').toLowerCase();
+  const cls = String(sectionEl?.className || '').toLowerCase();
+  const lbl = String(sectionLabel || '').toLowerCase();
+  return /(nav|navigation|navbar|menu)/.test(`${id} ${cls} ${lbl}`);
+}
+
+function _isPrimaryMenuAnchor(a, sectionEl, sectionLabel = '') {
+  if (!a) return false;
+  if (_isBrandLikeAnchor(a, sectionEl)) return false;
+  if (!_isNavigationLikeSection(sectionEl, sectionLabel)) return true;
+
+  const menuRoot = a.closest('.primary-navigation, .primary-menu, .nav-links, .navbar-nav, .menu, .menu-list, .desktop-menu, .mobile-menu, [role="menubar"], ul, ol, nav');
+  if (menuRoot) {
+    if (menuRoot.closest('.brand, .logo, .site-title, .navbar-brand, .navbar__brand, [class*="brand"], [class*="logo"]')) {
+      return false;
+    }
+    return true;
+  }
+
+  const parent = a.parentElement;
+  if (!parent) return false;
+  const siblingLinks = [...parent.querySelectorAll(':scope > a')].filter((x) => !_isBrandLikeAnchor(x, sectionEl));
+  if (siblingLinks.length >= 2) return true;
+
+  const parentHints = `${String(parent.className || '').toLowerCase()} ${String(parent.id || '').toLowerCase()}`;
+  if (/(nav|menu|links|primary|desktop|mobile)/.test(parentHints)) return true;
+
+  return false;
+}
+
 function _textareaField(idx, tag, val, fid, init = {}) {
   return `<div data-fid="${fid}" data-type="para" data-tag="${tag}">
     <label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);display:block;margin-bottom:4px">${idx}. ${tag}</label>
@@ -7213,6 +7755,17 @@ function _textareaField(idx, tag, val, fid, init = {}) {
       style="width:100%;padding:8px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.85rem;resize:vertical;outline:none;font-family:inherit"
       onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'">${_esc(val)}</textarea>
     ${_styleBar(fid, init)}
+  </div>`;
+}
+
+function _editorUsageGuideField(title, lines = []) {
+  const safeLines = (Array.isArray(lines) ? lines : []).filter(Boolean);
+  if (!safeLines.length) return '';
+  return `<div data-type="editor-guide" style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:rgba(99,102,241,.06)">
+    <label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:6px">${_esc(title || 'How To Edit')}</label>
+    <div style="display:grid;gap:4px">
+      ${safeLines.map((line, idx) => `<div style="font-size:.77rem;color:var(--text);line-height:1.35"><strong style="color:var(--accent)">${idx + 1}.</strong> ${_esc(line)}</div>`).join('')}
+    </div>
   </div>`;
 }
 
@@ -7225,14 +7778,60 @@ function _linkField(idx, tag, text, href, fid, init = {}) {
   const textColor = init.textColor || '#ffffff';
   const hoverBgColor = init.hoverBgColor || '#374151';
   const hoverTextColor = init.hoverTextColor || textColor;
+  const actionMode = ['popup', 'newtab', 'same'].includes(String(init.actionMode || '').trim()) ? String(init.actionMode).trim() : 'same';
+  const pages = _stagingHtmlPages(currentStagingArtifacts, currentStagingEntryPath);
+  const selectedInternal = _matchInternalLinkPagePath(href, pages);
+  const anchorChoices = _stagingSectionAnchorChoices();
+  const selectedAnchor = _extractAnchorFromHref(href);
+  const hasAnchorChoice = !!anchorChoices.find((opt) => opt.id === selectedAnchor);
+  const selectedAnchorPreset = !selectedInternal
+    ? ''
+    : (!selectedAnchor ? '' : (hasAnchorChoice ? selectedAnchor : '__custom__'));
   return `<div data-fid="${fid}" data-type="link" style="position:relative">
     <label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--muted);display:block;margin-bottom:4px">${idx}. ${tag}</label>
     <input type="text" value="${_esc(text)}" data-fid="${fid}-text" placeholder="Link label"
       style="width:100%;padding:8px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.88rem;outline:none;margin-bottom:4px"
       onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'" />
+    <div style="margin:6px 0 6px;padding:8px;border:1px solid var(--border);border-radius:6px;background:rgba(99,102,241,.04)">
+      <div style="margin-bottom:6px">
+        <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Internal page</label>
+        <select data-fid="${fid}-link-page" onchange="onLinkInternalPageChange('${fid}')"
+          style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">
+          <option value="">Custom / external URL</option>
+          ${pages.map((p) => `<option value="${_esc(p)}"${p === selectedInternal ? ' selected' : ''}>${_esc(_pageDisplayNameFromPath(p))}</option>`).join('')}
+        </select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div>
+          <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Target section</label>
+          <select data-fid="${fid}-link-anchor" onchange="onLinkAnchorPresetChange('${fid}')"
+            style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem" ${selectedInternal ? '' : 'disabled'}>
+            <option value="">No anchor</option>
+            ${anchorChoices.map((opt) => `<option value="${_esc(opt.id)}"${opt.id === selectedAnchorPreset ? ' selected' : ''}>${_esc(opt.label)}</option>`).join('')}
+            <option value="__custom__"${selectedAnchorPreset === '__custom__' ? ' selected' : ''}>Custom anchor…</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Anchor id</label>
+          <input type="text" value="${_esc(selectedAnchor)}" data-fid="${fid}-link-anchor-custom" placeholder="section-id"
+            oninput="onLinkAnchorCustomInput('${fid}')" ${selectedInternal ? '' : 'disabled'}
+            style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem;outline:none"
+            onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'" />
+        </div>
+      </div>
+      <div style="margin-top:6px">
+        <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Target action</label>
+        <select data-fid="${fid}-link-mode"
+          style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">
+          <option value="same" ${actionMode === 'same' ? 'selected' : ''}>Open in same tab</option>
+          <option value="newtab" ${actionMode === 'newtab' ? 'selected' : ''}>Open in new tab</option>
+          <option value="popup" ${actionMode === 'popup' ? 'selected' : ''}>Popup (themed)</option>
+        </select>
+      </div>
+    </div>
     <input type="text" value="${_esc(href)}" placeholder="href e.g. #section or https://…" data-fid="${fid}-href"
       style="width:100%;padding:8px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--muted);font-size:.8rem;outline:none"
-      onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'" />
+      onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'" oninput="syncLinkInternalSelections('${fid}')" />
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;padding:8px;border:1px solid var(--border);border-radius:6px;background:rgba(99,102,241,.04)">
       <label style="display:flex;align-items:center;gap:5px;font-size:.72rem;color:var(--muted)">
         <input type="checkbox" data-fid="${fid}-bg-enabled" ${bgEnabled} onchange="toggleLinkStyleInput('${fid}','bg')">
@@ -7346,6 +7945,121 @@ function _matchInternalClickActionPath(rawUrl, pages) {
   return '';
 }
 
+function _extractAnchorFromHref(rawHref) {
+  const raw = String(rawHref || '').trim();
+  if (!raw) return '';
+  const hashIdx = raw.indexOf('#');
+  if (hashIdx < 0) return '';
+  return String(raw.slice(hashIdx + 1) || '').trim();
+}
+
+function _stagingSectionAnchorChoices() {
+  const seen = new Set();
+  const out = [];
+  (stagingSections || []).forEach((entry, idx) => {
+    const id = String(entry?.anchorId || entry?.el?.id || '').trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const named = String(entry?.el?.dataset?.wbAnchorName || '').trim();
+    const base = String(entry?.baseLabel || `Section ${idx + 1}`).trim();
+    const label = named ? `${_friendlyAnchorName(named)} (#${id})` : `${base} (#${id})`;
+    out.push({ id, label });
+  });
+  return out;
+}
+
+function _matchInternalLinkPagePath(rawHref, pages) {
+  const raw = String(rawHref || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('#')) return String(currentStagingEntryPath || 'index.html').trim();
+  const cleanPath = raw.split('#')[0].split('?')[0];
+  if (!cleanPath || cleanPath === '#') return String(currentStagingEntryPath || 'index.html').trim();
+  return _matchInternalClickActionPath(cleanPath, pages);
+}
+
+function _composeInternalLinkHref(pagePath, anchorId) {
+  const page = String(pagePath || '').trim();
+  if (!page) return '';
+  const cleanAnchor = String(anchorId || '').trim().replace(/^#/, '');
+  const rel = _relativeHrefBetweenPages(currentStagingEntryPath, page);
+  if (!cleanAnchor) return rel || '#';
+  return `${rel === '#' ? '' : rel}#${cleanAnchor}`;
+}
+
+function _toggleLinkInternalControls(fid, enabled) {
+  const anchorSel = document.querySelector(`[data-fid="${fid}-link-anchor"]`);
+  const anchorInput = document.querySelector(`[data-fid="${fid}-link-anchor-custom"]`);
+  if (anchorSel) anchorSel.disabled = !enabled;
+  if (anchorInput) anchorInput.disabled = !enabled;
+}
+
+function onLinkInternalPageChange(fid) {
+  const pageEl = document.querySelector(`[data-fid="${fid}-link-page"]`);
+  if (!pageEl) return;
+  const page = String(pageEl.value || '').trim();
+  _toggleLinkInternalControls(fid, !!page);
+  if (!page) return;
+  const anchorSel = document.querySelector(`[data-fid="${fid}-link-anchor"]`);
+  const anchorInput = document.querySelector(`[data-fid="${fid}-link-anchor-custom"]`);
+  const preset = String(anchorSel?.value || '').trim();
+  const anchor = preset && preset !== '__custom__'
+    ? preset
+    : String(anchorInput?.value || '').trim().replace(/^#/, '');
+  const hrefEl = document.querySelector(`[data-fid="${fid}-href"]`);
+  if (!hrefEl) return;
+  hrefEl.value = _composeInternalLinkHref(page, anchor);
+}
+
+function onLinkAnchorPresetChange(fid) {
+  const pageEl = document.querySelector(`[data-fid="${fid}-link-page"]`);
+  const page = String(pageEl?.value || '').trim();
+  if (!page) return;
+  const anchorSel = document.querySelector(`[data-fid="${fid}-link-anchor"]`);
+  const anchorInput = document.querySelector(`[data-fid="${fid}-link-anchor-custom"]`);
+  if (!anchorSel || !anchorInput) return;
+  const preset = String(anchorSel.value || '').trim();
+  if (!preset) anchorInput.value = '';
+  else if (preset !== '__custom__') anchorInput.value = preset;
+  onLinkInternalPageChange(fid);
+}
+
+function onLinkAnchorCustomInput(fid) {
+  const pageEl = document.querySelector(`[data-fid="${fid}-link-page"]`);
+  const page = String(pageEl?.value || '').trim();
+  if (!page) return;
+  const anchorSel = document.querySelector(`[data-fid="${fid}-link-anchor"]`);
+  const anchorInput = document.querySelector(`[data-fid="${fid}-link-anchor-custom"]`);
+  if (!anchorInput) return;
+  const val = String(anchorInput.value || '').trim().replace(/^#/, '');
+  if (anchorSel) {
+    const hasPreset = [...anchorSel.options].some((opt) => opt.value === val);
+    anchorSel.value = !val ? '' : (hasPreset ? val : '__custom__');
+  }
+  onLinkInternalPageChange(fid);
+}
+
+function syncLinkInternalSelections(fid) {
+  const pageEl = document.querySelector(`[data-fid="${fid}-link-page"]`);
+  const hrefEl = document.querySelector(`[data-fid="${fid}-href"]`);
+  const anchorSel = document.querySelector(`[data-fid="${fid}-link-anchor"]`);
+  const anchorInput = document.querySelector(`[data-fid="${fid}-link-anchor-custom"]`);
+  if (!pageEl || !hrefEl || !anchorSel || !anchorInput) return;
+
+  const pages = _stagingHtmlPages(currentStagingArtifacts, currentStagingEntryPath);
+  const selectedPage = _matchInternalLinkPagePath(hrefEl.value, pages);
+  pageEl.value = selectedPage || '';
+  _toggleLinkInternalControls(fid, !!selectedPage);
+
+  const anchor = _extractAnchorFromHref(hrefEl.value).replace(/^#/, '');
+  anchorInput.value = anchor;
+  if (!selectedPage) {
+    anchorSel.value = '';
+    return;
+  }
+  const hasPreset = [...anchorSel.options].some((opt) => opt.value === anchor);
+  anchorSel.value = !anchor ? '' : (hasPreset ? anchor : '__custom__');
+}
+
 function onClickActionInternalPageChange(fid) {
   const pageEl = document.querySelector(`[data-fid="${fid}-click-page"]`);
   const urlEl = document.querySelector(`[data-fid="${fid}-click-url"]`);
@@ -7396,7 +8110,7 @@ function _ensureWbClickActionEngine(doc) {
     st.textContent = `
       .__wb_action_overlay{position:fixed;inset:0;background:rgba(10,15,25,.55);display:none;align-items:center;justify-content:center;z-index:999999}
       .__wb_action_overlay.open{display:flex}
-      .__wb_action_modal{width:min(92vw,980px);height:min(86vh,760px);background:var(--card,#fff);color:var(--text,#111827);border-radius:14px;box-shadow:0 22px 64px rgba(0,0,0,.35);border:1px solid color-mix(in srgb, var(--primary,#2563eb) 20%, transparent);display:flex;flex-direction:column;overflow:hidden}
+      .__wb_action_modal{width:min(96vw,1280px);height:min(90vh,860px);min-height:0;background:var(--card,#fff);color:var(--text,#111827);border-radius:14px;box-shadow:0 22px 64px rgba(0,0,0,.35);border:1px solid color-mix(in srgb, var(--primary,#2563eb) 20%, transparent);display:flex;flex-direction:column;overflow:hidden}
       .__wb_action_hd{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:linear-gradient(90deg, color-mix(in srgb, var(--primary,#2563eb) 14%, white), color-mix(in srgb, var(--secondary,#38bdf8) 10%, white));border-bottom:1px solid color-mix(in srgb, var(--primary,#2563eb) 18%, transparent)}
       .__wb_action_title{font-size:.84rem;font-weight:700;opacity:.9}
       .__wb_action_btns{display:flex;gap:8px}
@@ -7406,7 +8120,7 @@ function _ensureWbClickActionEngine(doc) {
       .__wb_action_btn.open svg{width:15px;height:15px;display:block;fill:currentColor}
       .__wb_action_fallback{display:none;margin:10px 12px;padding:10px 12px;border-radius:10px;border:1px solid color-mix(in srgb, var(--primary,#2563eb) 24%, transparent);background:color-mix(in srgb, var(--primary,#2563eb) 8%, white);font-size:.78rem;line-height:1.35}
       .__wb_action_fallback.open{display:block}
-      .__wb_action_frame{width:100%;height:100%;border:0;background:#fff}
+      .__wb_action_frame{display:block;flex:1 1 auto;width:100%;height:auto;min-height:0;border:0;background:#fff}
       [data-wb-click-enabled="1"]{cursor:pointer}
     `;
     doc.head.appendChild(st);
@@ -7423,20 +8137,25 @@ function _ensureWbClickActionEngine(doc) {
         if (/^[a-z0-9.-]+\\.[a-z]{2,}(?:[/:?#].*)?$/i.test(u)) return 'https://' + u;
         return u;
       }
+      function bindOverlay(o){
+        if (!o || o.__wbActionBound) return o;
+        o.addEventListener('click', function(e){ if (e.target === o) close(); });
+        o.querySelector('.close')?.addEventListener('click', close);
+        o.querySelector('.open')?.addEventListener('click', function(){
+          var u = o.dataset.url || '';
+          if (u) window.open(u, '_blank', 'noopener');
+        });
+        o.__wbActionBound = true;
+        return o;
+      }
       function ensureOverlay(){
         var o = document.querySelector('.__wb_action_overlay');
-        if (o) return o;
+        if (o) return bindOverlay(o);
         o = document.createElement('div');
         o.className = '__wb_action_overlay';
         o.innerHTML = '<div class="__wb_action_modal"><div class="__wb_action_hd"><span class="__wb_action_title">Quick View</span><div class="__wb_action_btns"><button class="__wb_action_btn open" aria-label="Open in new tab" title="Open in new tab"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42 9.3-9.29H14V3z"></path><path d="M5 5h6V3H3v8h2V5zm0 14h14v-6h2v8H3v-8h2v6z"></path></svg></button><button class="__wb_action_btn close" aria-label="Close">✕</button></div></div><div class="__wb_action_fallback" role="status" aria-live="polite"></div><iframe class="__wb_action_frame" src="about:blank" loading="lazy"></iframe></div>';
         document.body.appendChild(o);
-        o.addEventListener('click', function(e){ if (e.target === o) close(); });
-        o.querySelector('.close').addEventListener('click', close);
-        o.querySelector('.open').addEventListener('click', function(){
-          var u = o.dataset.url || '';
-          if (u) window.open(u, '_blank', 'noopener');
-        });
-        return o;
+        return bindOverlay(o);
       }
       function setFallback(o, isVisible, text){
         var box = o.querySelector('.__wb_action_fallback');
@@ -7573,6 +8292,36 @@ function _applyClickActionFromField(fieldsEl, fid, domEl) {
   }
 }
 
+function _applyLinkActionFromField(fieldsEl, fid, anchorEl) {
+  if (!anchorEl) return;
+  const mode = String(fieldsEl.querySelector(`[data-fid="${fid}-link-mode"]`)?.value || 'same').trim();
+  const href = String(fieldsEl.querySelector(`[data-fid="${fid}-href"]`)?.value || '').trim();
+  const normalizedUrl = _normalizeClickActionUrl(href || '#');
+  const useClickAction = ['popup', 'newtab'].includes(mode) && !!href;
+
+  if (useClickAction) {
+    anchorEl.dataset.wbClickEnabled = '1';
+    anchorEl.dataset.wbClickUrl = normalizedUrl;
+    anchorEl.dataset.wbClickMode = mode;
+    anchorEl.style.setProperty('cursor', 'pointer', 'important');
+  } else {
+    delete anchorEl.dataset.wbClickEnabled;
+    delete anchorEl.dataset.wbClickUrl;
+    delete anchorEl.dataset.wbClickMode;
+    anchorEl.style.removeProperty('cursor');
+    anchorEl.removeAttribute('tabindex');
+    anchorEl.removeAttribute('role');
+  }
+
+  if (mode === 'newtab') {
+    anchorEl.setAttribute('target', '_blank');
+    anchorEl.setAttribute('rel', 'noopener noreferrer');
+  } else {
+    anchorEl.removeAttribute('target');
+    anchorEl.removeAttribute('rel');
+  }
+}
+
 function removeSectionLink(btn, fid) {
   const wrap = btn.closest('[data-fid]');
   if (!wrap) return;
@@ -7595,6 +8344,7 @@ function addSectionLink(btn) {
     hoverEnabled: false,
     hoverBgColor: '#374151',
     hoverTextColor: '#ffffff',
+    actionMode: 'same',
   });
   wrap.after(newEl.firstElementChild);
   _renumberLinkFields();
@@ -7626,6 +8376,14 @@ function moveLinkField(btn, dir) {
 function _imgField(idx, tag, src, alt, fid, init = {}) {
   const mode = init.mode || 'none';
   const mediaType = String(init.mediaType || 'image').trim().toLowerCase();
+  const carouselInit = init.carousel || {};
+  const carouselUrls = Array.isArray(carouselInit.urls)
+    ? carouselInit.urls.map((u) => _normalizeStagingAssetUrl(u)).filter(Boolean)
+    : [];
+  const carouselEnabled = !!carouselInit.enabled && carouselUrls.length > 1;
+  const carouselAuto = carouselEnabled && !!carouselInit.auto;
+  const carouselDelaySec = Math.max(1, Math.round((Number(carouselInit.delayMs) || 5000) / 1000));
+  const carouselText = carouselUrls.join('\n');
   const isFileMedia = mediaType !== 'social';
   const sourceLabel = mediaType === 'video' ? 'Video source' : (mediaType === 'social' ? 'Social URL' : 'Image source');
   const sourceDisplay = isFileMedia ? _friendlyMediaSourceLabel(src) : src;
@@ -7670,6 +8428,32 @@ function _imgField(idx, tag, src, alt, fid, init = {}) {
     <div style="display:flex;gap:6px;margin-top:6px">
       <button class="btn btn-secondary btn-sm" onclick="openImageFieldMediaPicker('${fid}')" title="Choose media from uploaded library" style="flex:1">🗂 Choose From Media Library</button>
     </div>
+    <div data-fid="${fid}-carousel-wrap" style="margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px;background:rgba(99,102,241,.04);${mediaType === 'image' ? '' : 'display:none;'}">
+      <label style="display:flex;align-items:center;gap:6px;font-size:.72rem;color:var(--muted)">
+        <input type="checkbox" data-fid="${fid}-carousel-enabled" ${carouselEnabled ? 'checked' : ''} onchange="_toggleImageCarouselField('${fid}')">
+        Enable image carousel (this image only)
+      </label>
+      <textarea data-fid="${fid}-carousel-urls" rows="3" ${carouselEnabled ? '' : 'disabled'}
+        placeholder="One image URL/path per line"
+        style="width:100%;padding:7px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem;outline:none;resize:vertical;margin-top:6px;font-family:inherit"
+        onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'">${_esc(carouselText)}</textarea>
+      <div style="display:grid;grid-template-columns:1fr 140px;gap:8px;margin-top:6px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:.72rem;color:var(--muted)">
+          <input type="checkbox" data-fid="${fid}-carousel-auto" ${carouselAuto ? 'checked' : ''} ${carouselEnabled ? '' : 'disabled'} onchange="_toggleImageCarouselField('${fid}')">
+          Auto animation
+        </label>
+        <div>
+          <label style="font-size:.68rem;color:var(--muted);display:block;margin-bottom:3px">Delay (sec)</label>
+          <input type="number" min="1" max="120" step="1" data-fid="${fid}-carousel-delay" value="${carouselDelaySec}" ${carouselAuto ? '' : 'disabled'}
+            style="width:100%;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem;outline:none"
+            onfocus="this.style.borderColor='var(--accent)'" onblur="this.style.borderColor='var(--border)'">
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;flex-wrap:wrap">
+        <button type="button" class="btn btn-secondary btn-sm" data-fid="${fid}-carousel-add-src" onclick="addImageSourceToCarousel('${fid}')" ${mediaType === 'image' ? '' : 'disabled'}>＋ Add Current Source</button>
+        <span style="font-size:.68rem;color:var(--muted)">Use at least 2 images. Hover image to see ‹ › controls.</span>
+      </div>
+    </div>
     ${_clickActionField(fid, clickInit)}
   </div>`;
 }
@@ -7681,6 +8465,10 @@ function _esc(s) {
 function _getDeepTextTarget(el) {
   let target = el;
   while (target.children.length === 1) {
+    const hasOwnText = [...target.childNodes].some(
+      (node) => node.nodeType === 3 && String(node.textContent || '').trim() !== ''
+    );
+    if (hasOwnText) break;
     const child = target.children[0];
     const tag = child.tagName;
     if (['SPAN','EM','STRONG','B','I','MARK','SMALL'].includes(tag)) {
@@ -7698,6 +8486,41 @@ function _setParagraphText(el, text) {
     target.style.setProperty('white-space', 'normal', 'important');
   } else {
     target.textContent = raw;
+  }
+}
+
+function _stripUtilityText(el) {
+  const tmp = el?.cloneNode(true);
+  if (!tmp) return '';
+  tmp.querySelectorAll('.__wb_badge, .__wb_badge_anchor, .n').forEach(n => n.remove());
+  return String(tmp.innerText || tmp.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function _pillText(el) {
+  const tmp = el?.cloneNode(true);
+  if (!tmp) return '';
+  tmp.querySelectorAll('.n').forEach(n => n.remove());
+  return String(tmp.innerText || tmp.textContent || '').replace(/\s+/g, ' ').trim();
+}
+
+function _setPillText(el, text) {
+  if (!el) return;
+  const label = String(text || '').trim();
+  const numSpan = el.querySelector('.n');
+  if (!numSpan) {
+    _setText(el, label);
+    return;
+  }
+  [...el.childNodes].forEach((node) => {
+    if (node !== numSpan && node.nodeType === 3) node.remove();
+  });
+  const existingText = [...el.childNodes].find((node) => node !== numSpan && node.nodeType === 3) || null;
+  if (label) {
+    const nextText = ` ${label}`;
+    if (existingText) existingText.textContent = nextText;
+    else el.appendChild(el.ownerDocument.createTextNode(nextText));
+  } else if (existingText) {
+    existingText.textContent = '';
   }
 }
 
@@ -8562,11 +9385,11 @@ function _gridCardEditor(cardIdx, data, opts = {}) {
     : `<div style="height:54px;border:1px dashed var(--border);border-radius:6px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:.72rem;margin-top:6px">No image selected</div>`;
   return `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 10px 8px;margin-bottom:8px;background:var(--bg)">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-      <label style="font-size:.72rem;font-weight:700;color:var(--accent);display:block;margin:0">Grid Item ${cardIdx + 1}</label>
+      <label style="font-size:.72rem;font-weight:700;color:var(--accent);display:block;margin:0">Card ${cardIdx + 1} (Right Panel)</label>
       <button class="btn btn-secondary btn-sm" type="button" onclick="removeGridCardFromActiveSection(${cardIdx})" title="Delete this grid card">🗑 Delete</button>
     </div>
     <div style="display:grid;grid-template-columns:1fr;gap:6px">
-      <label style="font-size:.7rem;color:var(--muted)">Title / Label</label>
+      <label style="font-size:.7rem;color:var(--muted)">Card Title</label>
       <input data-fid="${tFid}" type="text" value="${_esc(data.title || '')}" placeholder="Card title"
         oninput="_previewMediaCarouselGridItem(${cardIdx})"
         style="width:100%;padding:7px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.8rem;outline:none"
@@ -8578,7 +9401,7 @@ function _gridCardEditor(cardIdx, data, opts = {}) {
       </div>` : ''}
       ${includeImage ? _clickActionField(tFid, data.titleClick || {}) : ''}
 
-      <label style="font-size:.7rem;color:var(--muted)">Body</label>
+      <label style="font-size:.7rem;color:var(--muted)">Card Description</label>
       <textarea data-fid="${bFid}" rows="2" placeholder="Card text"
         oninput="_previewMediaCarouselGridItem(${cardIdx})"
         style="width:100%;padding:7px 10px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.8rem;outline:none;resize:vertical"
@@ -9670,6 +10493,8 @@ function _heroLayoutField(init = {}) {
   const textAlign = _normalizeTextAlignValue(init.textAlign || 'left');
   const vAlign = ['top', 'center', 'bottom'].includes(init.vAlign) ? init.vAlign : 'top';
   const layoutMode = ['preserve','flex','grid'].includes(init.layoutMode) ? init.layoutMode : 'preserve';
+  const wrapEnabled = !!init.wrapImage;
+  const imagePosition = ['top', 'middle', 'bottom'].includes(init.imagePosition) ? init.imagePosition : 'middle';
   const disabled = hasImage ? '' : 'disabled';
   return `<div data-type="hero-layout" style="border-top:1px dashed var(--border);padding-top:12px;margin-top:6px">
     <label style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--accent);display:block;margin-bottom:8px">🧭 Hero / Intro Layout</label>
@@ -9694,6 +10519,20 @@ function _heroLayoutField(init = {}) {
           <option value="top" ${vAlign === 'top' ? 'selected' : ''}>Top</option>
           <option value="center" ${vAlign === 'center' ? 'selected' : ''}>Center</option>
           <option value="bottom" ${vAlign === 'bottom' ? 'selected' : ''}>Bottom</option>
+        </select>
+      </div>
+      <div style="grid-column:1 / span 2">
+        <label style="display:flex;align-items:center;gap:7px;font-size:.78rem;color:var(--text);margin-top:2px">
+          <input type="checkbox" id="heroTextWrapEnabled" ${wrapEnabled ? 'checked' : ''} ${disabled}>
+          Enable text wrap around image
+        </label>
+      </div>
+      <div style="grid-column:1 / span 2">
+        <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:4px">Image placement</label>
+        <select id="heroImagePosition" style="width:100%;padding:7px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.8rem">
+          <option value="top" ${imagePosition === 'top' ? 'selected' : ''}>Top</option>
+          <option value="middle" ${imagePosition === 'middle' ? 'selected' : ''}>Middle</option>
+          <option value="bottom" ${imagePosition === 'bottom' ? 'selected' : ''}>Bottom</option>
         </select>
       </div>
       <div style="grid-column:1 / span 2">
@@ -9846,10 +10685,66 @@ function _applySectionAnchorRename(fieldsEl, doc, el, index) {
    Walks down to the deepest single-child inline element that holds the text,
    so font classes on wrappers like <span class="fancy"> are preserved. */
 function _setText(el, text) {
+  const nextText = String(text || '');
+
+  // Links often include decorative children like arrow/caret/icon spans.
+  // Update only the leading text node so those children stay intact.
+  if (el && el.tagName === 'A') {
+    const elementChildren = [...el.children];
+    const hasDecorativeChild = elementChildren.some((child) => {
+      const tag = String(child.tagName || '').toUpperCase();
+      if (['SVG', 'IMG', 'I'].includes(tag)) return true;
+      const cls = String(child.className || '').toLowerCase();
+      if (/(arrow|caret|icon|chevron|glyph)/.test(cls)) return true;
+      const txt = String(child.textContent || '').trim();
+      return ['→', '›', '»', '⟶', '➜', '↗'].includes(txt);
+    });
+
+    if (hasDecorativeChild) {
+      const textNodes = [...el.childNodes].filter((n) => n.nodeType === 3);
+      textNodes.forEach((n) => n.remove());
+      const spacer = nextText ? ' ' : '';
+      el.insertBefore(el.ownerDocument.createTextNode(`${nextText}${spacer}`), el.firstChild || null);
+      return;
+    }
+  }
+
+  // Preserve simple inline emphasis (e.g., H1 text with a single <em>)
+  // when the edited text still contains that highlighted phrase.
+  if (el && el.children && el.children.length === 1) {
+    const child = el.children[0];
+    const tag = String(child.tagName || '').toUpperCase();
+    if (['SPAN', 'EM', 'STRONG', 'B', 'I', 'MARK', 'SMALL'].includes(tag)) {
+      const highlight = String(child.textContent || '').trim();
+      if (!nextText) {
+        el.textContent = '';
+        return;
+      }
+      if (highlight) {
+        const src = nextText;
+        const srcLower = src.toLowerCase();
+        const needleLower = highlight.toLowerCase();
+        const hit = srcLower.indexOf(needleLower);
+        if (hit >= 0) {
+          const before = src.slice(0, hit);
+          const matched = src.slice(hit, hit + highlight.length);
+          const after = src.slice(hit + highlight.length);
+          const styledNode = child.cloneNode(true);
+          styledNode.textContent = matched;
+          el.textContent = '';
+          if (before) el.appendChild(el.ownerDocument.createTextNode(before));
+          el.appendChild(styledNode);
+          if (after) el.appendChild(el.ownerDocument.createTextNode(after));
+          return;
+        }
+      }
+    }
+  }
+
   // Walk into sole child inline elements (span, em, strong, b, i, a without href change)
   const target = _getDeepTextTarget(el);
   // Only set textContent on the deepest target; preserves all ancestor element classes/styles
-  target.textContent = text;
+  target.textContent = nextText;
 }
 
 /* Apply style bar values from the editor panel onto a live DOM element */
@@ -9905,6 +10800,7 @@ function applySecEdits() {
   let hIdx = 0, pIdx = 0, lIdx = 0, iIdx = 0;
   let fieldNum = 0;
   _ensureImageAnimationStyles(doc);
+  _ensureInlineImageCarouselEngine(doc);
   _ensureWbClickActionEngine(doc);
 
   // Logo + Brand Name — only for first section
@@ -9946,14 +10842,6 @@ function applySecEdits() {
       logoImg.style.setProperty('margin', '0 8px 0 0', 'important');
       logoImg.style.setProperty('flex-shrink', '0', 'important');
 
-      const logoWrap = logoImg.parentElement;
-      if (logoWrap) {
-        const wrapStyle = logoWrap.style;
-        if (wrapStyle.getPropertyValue('display') === 'inline-flex') wrapStyle.removeProperty('display');
-        if (wrapStyle.getPropertyValue('align-items') === 'center') wrapStyle.removeProperty('align-items');
-        const wrapGap = wrapStyle.getPropertyValue('gap');
-        if (wrapGap === '6px' || wrapGap === '10px') wrapStyle.removeProperty('gap');
-      }
       fieldsEl._logoEl = logoImg;
       iIdx = 1;
     }
@@ -9976,33 +10864,75 @@ function applySecEdits() {
     }
   }
 
-  // Headings — apply text + styles
-  headings.forEach(h => {
-    fieldNum++;
-    const fid = `txt-${fieldNum}`;
-    const inp = fieldsEl.querySelector(`input[data-fid="${fid}"]`);
-    if (inp) _setText(h, inp.value);
-    _applyStyleBarToEl(fieldsEl, fid, h);
-    _applyClickActionFromField(fieldsEl, fid, h);
-  });
+  // Headings — apply text + styles using stable field bindings when available
+  const textFieldDivs = [...fieldsEl.querySelectorAll('[data-type="text"]')];
+  if (textFieldDivs.length) {
+    textFieldDivs.forEach((div) => {
+      const fid = String(div.getAttribute('data-fid') || '');
+      if (!fid) return;
+      const domEl = div._domEl || _getFidTargets(el, fid)[0] || null;
+      const inp = div.querySelector(`input[data-fid="${fid}"]`) || fieldsEl.querySelector(`input[data-fid="${fid}"]`);
+      if (!domEl) return;
+      if (inp) _setText(domEl, inp.value);
+      _applyStyleBarToEl(fieldsEl, fid, domEl);
+      _applyClickActionFromField(fieldsEl, fid, domEl);
+    });
+    fieldNum += textFieldDivs.length;
+  } else {
+    headings.forEach(h => {
+      fieldNum++;
+      const fid = `txt-${fieldNum}`;
+      const inp = fieldsEl.querySelector(`input[data-fid="${fid}"]`);
+      if (inp) _setText(h, inp.value);
+      _applyStyleBarToEl(fieldsEl, fid, h);
+      _applyClickActionFromField(fieldsEl, fid, h);
+    });
+  }
 
-  // Paragraphs — apply text + styles
-  const paraEntries = fieldsEl._paraEntries || paras.map((p, idx) => ({ el: p, fid: `para-${fieldNum + idx + 1}`, parts: [p.innerText || ''], partIndex: 0, isSplit: false }));
-  const paraGroups = new Map();
-  paraEntries.forEach((entry, idx) => {
-    const fid = entry.fid || `para-${fieldNum + idx + 1}`;
-    const ta = fieldsEl.querySelector(`textarea[data-fid="${fid}"]`);
-    const groupKey = entry.el;
-    if (!paraGroups.has(groupKey)) paraGroups.set(groupKey, { el: entry.el, entries: [] });
-    paraGroups.get(groupKey).entries.push({ ...entry, fid, ta });
-    _applyStyleBarToEl(fieldsEl, fid, entry.el);
-  });
-  paraGroups.forEach(({ el: paraEl, entries: groupEntries }) => {
-    const ordered = groupEntries.sort((a, b) => a.partIndex - b.partIndex);
-    const merged = ordered.map(item => String(item.ta ? item.ta.value : '')).join('\n\n');
-    _setParagraphText(paraEl, merged);
-  });
-  fieldNum += paraEntries.length;
+  // Paragraphs — apply text + styles using stable field bindings when available
+  const paraFieldDivs = [...fieldsEl.querySelectorAll('[data-type="para"]')];
+  if (paraFieldDivs.length) {
+    const paraGroups = new Map();
+    paraFieldDivs.forEach((div, idx) => {
+      const fid = String(div.getAttribute('data-fid') || `para-${idx + 1}`);
+      const domEl = div._domEl || _getFidTargets(el, fid)[0] || null;
+      const ta = div.querySelector(`textarea[data-fid="${fid}"]`) || fieldsEl.querySelector(`textarea[data-fid="${fid}"]`);
+      if (!domEl) return;
+      if (!paraGroups.has(domEl)) paraGroups.set(domEl, []);
+      paraGroups.get(domEl).push({
+        fid,
+        partIndex: Number(div._paraPartIndex || 0),
+        value: String(ta?.value || ''),
+        domEl,
+      });
+      _applyStyleBarToEl(fieldsEl, fid, domEl);
+    });
+    paraGroups.forEach((items, paraEl) => {
+      const merged = items
+        .sort((a, b) => a.partIndex - b.partIndex)
+        .map((item) => item.value)
+        .join('\n\n');
+      _setParagraphText(paraEl, merged);
+    });
+    fieldNum += paraFieldDivs.length;
+  } else {
+    const paraEntries = fieldsEl._paraEntries || paras.map((p, idx) => ({ el: p, fid: `para-${fieldNum + idx + 1}`, parts: [p.innerText || ''], partIndex: 0, isSplit: false }));
+    const paraGroups = new Map();
+    paraEntries.forEach((entry, idx) => {
+      const fid = entry.fid || `para-${fieldNum + idx + 1}`;
+      const ta = fieldsEl.querySelector(`textarea[data-fid="${fid}"]`);
+      const groupKey = entry.el;
+      if (!paraGroups.has(groupKey)) paraGroups.set(groupKey, { el: entry.el, entries: [] });
+      paraGroups.get(groupKey).entries.push({ ...entry, fid, ta });
+      _applyStyleBarToEl(fieldsEl, fid, entry.el);
+    });
+    paraGroups.forEach(({ el: paraEl, entries: groupEntries }) => {
+      const ordered = groupEntries.sort((a, b) => a.partIndex - b.partIndex);
+      const merged = ordered.map(item => String(item.ta ? item.ta.value : '')).join('\n\n');
+      _setParagraphText(paraEl, merged);
+    });
+    fieldNum += paraEntries.length;
+  }
 
   // Links — iterate by current field order (supports add/remove/reorder)
   if (!isMediaCardCarousel) {
@@ -10063,6 +10993,7 @@ function applySecEdits() {
       if (textColor) anchor.style.setProperty('color', textColor, 'important');
       const linkId = _ensureWbLinkId(anchor);
       _upsertLinkHoverRule(el.ownerDocument, linkId, hoverBgColor, hoverTextColor);
+      _applyLinkActionFromField(fieldsEl, fid, anchor);
       orderedAnchors.push(anchor);
     } else if (newText) {
       // Newly added field (no _anchorEl) — create fresh anchor
@@ -10078,6 +11009,7 @@ function applySecEdits() {
       if (textColor) a.style.setProperty('color', textColor, 'important');
       const linkId = _ensureWbLinkId(a);
       _upsertLinkHoverRule(el.ownerDocument, linkId, hoverBgColor, hoverTextColor);
+      _applyLinkActionFromField(fieldsEl, fid, a);
       div._anchorEl = a; // bind for future applies
       orderedAnchors.push(a);
     }
@@ -10113,8 +11045,55 @@ function applySecEdits() {
     sharedParent.insertBefore(marker, lastOrig.nextSibling);
     orderedAnchors.forEach(a => sharedParent.insertBefore(a, marker));
     marker.remove();
+  } else if (orderedAnchors.length) {
+    // Scattered anchors (different parents per anchor): preserve in-place updates,
+    // and ensure brand-new anchors are actually attached near a neighboring link.
+    linkDivs.forEach((div, idx) => {
+      const anchor = div._anchorEl;
+      if (!anchor || anchor.isConnected) return;
+
+      const _insertNear = (neighbor, before) => {
+        if (!neighbor || !neighbor.isConnected) return false;
+        const neighborWrap = _wrapperOf(neighbor);
+        const parent = neighborWrap.parentNode;
+        if (!parent) return false;
+        const nodeToInsert = neighborWrap.tagName === 'LI'
+          ? (() => {
+              const li = el.ownerDocument.createElement('li');
+              li.appendChild(anchor);
+              return li;
+            })()
+          : anchor;
+        parent.insertBefore(nodeToInsert, before ? neighborWrap : neighborWrap.nextSibling);
+        return true;
+      };
+
+      let inserted = false;
+      for (let p = idx - 1; p >= 0 && !inserted; p--) {
+        inserted = _insertNear(linkDivs[p]?._anchorEl || null, false);
+      }
+      for (let n = idx + 1; n < linkDivs.length && !inserted; n++) {
+        inserted = _insertNear(linkDivs[n]?._anchorEl || null, true);
+      }
+
+      if (!inserted) {
+        const fallbackParent = fieldsEl._linkInsertParent;
+        if (fallbackParent && fallbackParent.isConnected) {
+          if (fieldsEl._linkInsertAsListItem && (fallbackParent.tagName === 'UL' || fallbackParent.tagName === 'OL')) {
+            const li = el.ownerDocument.createElement('li');
+            li.appendChild(anchor);
+            fallbackParent.appendChild(li);
+          } else {
+            fallbackParent.appendChild(anchor);
+          }
+        } else {
+          el.appendChild(anchor);
+        }
+      }
+    });
   }
-  // Scattered anchors (different parents per anchor): text/href updated in-place above only
+  // Scattered anchors (different parents per anchor): text/href updated in-place,
+  // with new anchors attached near neighboring links above.
 
   // Update _anchorEls and _anchorEl stamps to reflect current state (for subsequent applies)
   fieldsEl._anchorEls = orderedAnchors.slice();
@@ -10165,6 +11144,10 @@ function applySecEdits() {
     const altEl = fieldsEl.querySelector(`input[data-fid="${fid}-alt"]`);
     const animEl = fieldsEl.querySelector(`select[data-fid="${fid}-anim"]`);
     const typeEl = fieldsEl.querySelector(`select[data-fid="${fid}-media-type"]`);
+    const imgCarouselEnabledEl = fieldsEl.querySelector(`input[data-fid="${fid}-carousel-enabled"]`);
+    const imgCarouselUrlsEl = fieldsEl.querySelector(`textarea[data-fid="${fid}-carousel-urls"]`);
+    const imgCarouselAutoEl = fieldsEl.querySelector(`input[data-fid="${fid}-carousel-auto"]`);
+    const imgCarouselDelayEl = fieldsEl.querySelector(`input[data-fid="${fid}-carousel-delay"]`);
     const mediaType = String(typeEl?.value || 'image').toLowerCase();
 
     let node = div._imgEl || fieldsEl._imgFidToEl?.get(fid);
@@ -10178,12 +11161,16 @@ function applySecEdits() {
       el.appendChild(fallback);
       node = fallback;
     }
+    if (node && String(node.tagName || '').toUpperCase() === 'IMG') {
+      node = _resetInlineImageCarouselDom(node);
+    }
     node = _replaceMediaNodeType(node, mediaType);
     node.dataset.wbMediaType = mediaType;
 
     const rawSrc = String(srcEl?.value || '').trim();
     const newSrc = mediaType === 'social' ? _normalizeClickActionUrl(rawSrc) : _normalizeStagingAssetUrl(rawSrc);
     const newAlt = String(altEl?.value || '').trim();
+    const parsedCarouselUrls = _parseInlineImageCarouselUrls(String(imgCarouselUrlsEl?.value || ''));
 
     if (mediaType === 'image') {
       if (newSrc) {
@@ -10197,9 +11184,37 @@ function applySecEdits() {
         node.dataset.wbEditorHidden = '1';
       }
       node.alt = newAlt;
+      const finalCarouselUrls = parsedCarouselUrls.slice();
+      if (newSrc && !finalCarouselUrls.includes(newSrc)) finalCarouselUrls.unshift(newSrc);
+      const enableInlineCarousel = !!imgCarouselEnabledEl?.checked && finalCarouselUrls.length > 1;
+      if (enableInlineCarousel) {
+        node.dataset.wbImgCarousel = 'on';
+        node.dataset.wbImgCarouselUrls = finalCarouselUrls.join('||');
+        const cur = parseInt(String(node.dataset.wbImgCarouselIndex || '0'), 10);
+        node.dataset.wbImgCarouselIndex = String(Number.isFinite(cur) && cur >= 0 ? (cur % finalCarouselUrls.length) : 0);
+        const autoOn = !!imgCarouselAutoEl?.checked;
+        if (autoOn) {
+          node.dataset.wbImgCarouselAuto = 'on';
+          node.dataset.wbImgCarouselDelayMs = String(_clampInlineImageCarouselDelayMs(imgCarouselDelayEl?.value, 5000));
+        } else {
+          delete node.dataset.wbImgCarouselAuto;
+          delete node.dataset.wbImgCarouselDelayMs;
+        }
+      } else {
+        delete node.dataset.wbImgCarousel;
+        delete node.dataset.wbImgCarouselUrls;
+        delete node.dataset.wbImgCarouselIndex;
+        delete node.dataset.wbImgCarouselAuto;
+        delete node.dataset.wbImgCarouselDelayMs;
+      }
       _applyImgAnimation(node, animEl?.value || 'none');
       _applyClickActionFromField(fieldsEl, fid, node);
     } else if (mediaType === 'video') {
+      delete node.dataset.wbImgCarousel;
+      delete node.dataset.wbImgCarouselUrls;
+      delete node.dataset.wbImgCarouselIndex;
+      delete node.dataset.wbImgCarouselAuto;
+      delete node.dataset.wbImgCarouselDelayMs;
       node.removeAttribute('href');
       node.textContent = '';
       if (newSrc) {
@@ -10213,6 +11228,11 @@ function applySecEdits() {
       if (newAlt) node.setAttribute('aria-label', newAlt);
       _applyClickActionFromField(fieldsEl, fid, node);
     } else {
+      delete node.dataset.wbImgCarousel;
+      delete node.dataset.wbImgCarouselUrls;
+      delete node.dataset.wbImgCarouselIndex;
+      delete node.dataset.wbImgCarouselAuto;
+      delete node.dataset.wbImgCarouselDelayMs;
       node.removeAttribute('src');
       node.setAttribute('href', newSrc || '#');
       node.textContent = newAlt || 'Open Social Link';
@@ -10226,6 +11246,10 @@ function applySecEdits() {
       fieldsEl._imgFidToEl.set(fid, node);
     }
   });
+
+  try {
+    doc.defaultView?.__wbRefreshInlineImageCarousel?.();
+  } catch (_) {}
 
   // Alliance table rows (if present in this section)
   const allianceMeta = fieldsEl._allianceMeta;
@@ -10337,6 +11361,36 @@ function applySecEdits() {
     }
   }
 
+  const stripMeta = fieldsEl._stripMeta;
+  if (stripMeta) {
+    const leadEl = stripMeta.leadEl || null;
+    if (leadEl && stripMeta.leadFid) {
+      const leadVal = String(fieldsEl.querySelector(`[data-fid="${stripMeta.leadFid}"]`)?.value || '').trim();
+      _setText(leadEl, leadVal);
+    }
+    (stripMeta.badgeEls || []).forEach((badgeEl, idx) => {
+      const fid = stripMeta.badgeFids?.[idx] || '';
+      if (!fid) return;
+      const badgeVal = String(fieldsEl.querySelector(`[data-fid="${fid}"]`)?.value || '').trim();
+      _setText(badgeEl, badgeVal);
+    });
+  }
+
+  const elevenMeta = fieldsEl._elevenMeta;
+  if (elevenMeta) {
+    const titleEl = elevenMeta.titleEl || null;
+    if (titleEl && elevenMeta.titleFid) {
+      const titleVal = String(fieldsEl.querySelector(`[data-fid="${elevenMeta.titleFid}"]`)?.value || '').trim();
+      _setText(titleEl, titleVal);
+    }
+    (elevenMeta.pillEls || []).forEach((pillEl, idx) => {
+      const fid = elevenMeta.pillFids?.[idx] || '';
+      if (!fid) return;
+      const pillVal = String(fieldsEl.querySelector(`[data-fid="${fid}"]`)?.value || '').trim();
+      _setPillText(pillEl, pillVal);
+    });
+  }
+
   // Image collage edits (order + weight + focus)
   const collageMeta = fieldsEl._collageMeta;
   if (collageMeta && collageMeta.container) {
@@ -10410,6 +11464,38 @@ function applySecEdits() {
     const textAlign = fieldsEl.querySelector('#heroTextAlign')?.value || 'left';
     const vAlign = fieldsEl.querySelector('#heroTextVAlign')?.value || 'top';
     const layoutMode = fieldsEl.querySelector('#heroLayoutMode')?.value || 'preserve';
+    const wrapEnabled = !!fieldsEl.querySelector('#heroTextWrapEnabled')?.checked;
+    const imagePosition = fieldsEl.querySelector('#heroImagePosition')?.value || 'middle';
+
+    if (el.matches('[data-wb-sec-template="image-text"]')) {
+      const wrapFrame = el.querySelector('.wb-image-text-frame') || el.firstElementChild;
+      const imageEl = el.querySelector('img, .wb-image-text-img') || el.querySelector('img');
+      const textCopy = el.querySelector('.wb-image-text-copy, p, div') || wrapFrame?.lastElementChild || wrapFrame?.firstElementChild || null;
+      el.dataset.wbImageWrap = wrapEnabled ? '1' : '0';
+      el.dataset.wbImagePosition = imagePosition;
+      if (wrapFrame) {
+        wrapFrame.dataset.wbImageWrap = wrapEnabled ? '1' : '0';
+        wrapFrame.dataset.wbImagePosition = imagePosition;
+      }
+      if (imageEl) {
+        imageEl.dataset.wbImageWrap = wrapEnabled ? '1' : '0';
+        imageEl.dataset.wbImagePosition = imagePosition;
+        const isTopPlacement = imagePosition === 'top';
+        const isBottomPlacement = imagePosition === 'bottom';
+        const shouldWrap = wrapEnabled && !isTopPlacement && !isBottomPlacement;
+        imageEl.style.setProperty('float', shouldWrap ? 'left' : 'none', 'important');
+        imageEl.style.setProperty('clear', isTopPlacement ? 'both' : 'none', 'important');
+        imageEl.style.setProperty('display', 'block', 'important');
+        imageEl.style.setProperty('margin', shouldWrap ? '0 26px 0 0' : (isTopPlacement ? '0 0 18px 0' : (isBottomPlacement ? '18px 26px 0 0' : '0 0 18px 0')), 'important');
+        imageEl.style.setProperty('vertical-align', 'top', 'important');
+        imageEl.style.setProperty('width', shouldWrap ? '42%' : '100%', 'important');
+        imageEl.style.setProperty('max-width', shouldWrap ? '520px' : '100%', 'important');
+      }
+      if (textCopy) {
+        const isWrappedMiddle = wrapEnabled && !isTopPlacement && !isBottomPlacement;
+        textCopy.style.setProperty('overflow', isWrappedMiddle ? 'hidden' : 'visible', 'important');
+      }
+    }
 
     if (imageTarget) {
       if (showImage) {
@@ -10666,6 +11752,58 @@ function _injectResponsiveEnhancements(doc) {
     section[data-wb-sec-template="image-text"] > div[style*="grid-template-columns"] {
       grid-template-columns: 1fr !important;
       gap: 24px !important;
+    }
+    section[data-wb-sec-template="image-text"] .wb-image-text-frame,
+    section[data-wb-sec-template="image-text"] > div {
+      display: block !important;
+      overflow: hidden !important;
+    }
+    section[data-wb-sec-template="image-text"] .wb-image-text-copy,
+    section[data-wb-sec-template="image-text"] p,
+    section[data-wb-sec-template="image-text"] div {
+      overflow: hidden !important;
+    }
+    section[data-wb-sec-template="image-text"] img,
+    section[data-wb-sec-template="image-text"] .wb-image-text-img {
+      display: block !important;
+      max-width: 520px !important;
+      width: 42% !important;
+      margin: 0 26px 18px 0 !important;
+      border-radius: 12px !important;
+      object-fit: cover !important;
+    }
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="0"] img,
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="0"] .wb-image-text-img {
+      float: none !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 0 18px 0 !important;
+    }
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="top"] img,
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="top"] .wb-image-text-img {
+      float: none !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 0 18px 0 !important;
+      clear: both !important;
+      display: block !important;
+      vertical-align: top !important;
+    }
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="middle"] img,
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="middle"] .wb-image-text-img {
+      float: left !important;
+      width: 42% !important;
+      max-width: 520px !important;
+      margin: 0 26px 0 0 !important;
+      clear: none !important;
+    }
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="bottom"] img,
+    section[data-wb-sec-template="image-text"][data-wb-image-wrap="1"][data-wb-image-position="bottom"] .wb-image-text-img {
+      float: left !important;
+      width: 42% !important;
+      max-width: 520px !important;
+      margin: 18px 26px 0 0 !important;
+      clear: none !important;
     }
     section[data-wb-sec-template="cards-grid"] div[style*="grid-template-columns"],
     section[data-wb-sec-template="testimonials"] div[style*="grid-template-columns"],
@@ -11170,7 +12308,7 @@ async function goLive() {
       local: 'local output',
     };
     const targetLabel = targetMap[r.target] || 'local output';
-    let details = `Live on <b>${targetLabel}</b><br>URL: <a href="${r.url}" target="_blank">${r.url}</a>`;
+    let details = `Live on ${targetLabel}\nURL: ${r.url}`;
     let shortMsg = 'Deployment Success';
     if (r.target === 'gdrive') {
       const parts = [];
@@ -11179,7 +12317,7 @@ async function goLive() {
         parts.push(`${Number(r.all_asset_files)} total asset file(s)`);
       }
       if (r.folder_name) parts.push(`folder: ${r.folder_name}`);
-      if (parts.length) details += `<br>${parts.join(', ')}`;
+      if (parts.length) details += `\n${parts.join(', ')}`;
     }
     styledAlert(details, { icon: '🚀', title: 'Deployment Complete', okLabel: 'OK', okClass: 'btn-success' });
     toast(shortMsg);

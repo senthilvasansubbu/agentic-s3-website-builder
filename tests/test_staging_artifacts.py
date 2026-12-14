@@ -2,6 +2,7 @@
 
 import json
 import io
+import re
 import zipfile
 from pathlib import Path
 
@@ -22,6 +23,13 @@ def _insert_website(db, user_id: str, website_id: str, local_path: str):
         """,
         (website_id, user_id, "Staging Test Site", "Staging Test Site", local_path),
     )
+
+
+def _expected_import_root(website_id: str, name: str = "Staging Test Site") -> Path:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(name or "").strip().lower())
+    slug = re.sub(r"-+", "-", slug).strip("-._")
+    slug = slug[:90] if slug else "website"
+    return Path("output") / "staging" / f"{slug}-{website_id[:8]}"
 
 
 def test_get_staged_html_returns_manifest_metadata(client, verified_user, _in_memory_db, tmp_path):
@@ -221,3 +229,129 @@ def test_get_website_dir_suffixes_duplicate_project_dir(tmp_path, monkeypatch):
     assert Path(resolved_dir).name.startswith("duplicate-site_")
     assert (Path(resolved_dir) / "assets" / "css").exists()
     assert (Path(resolved_dir) / "assets" / "images").exists()
+
+
+def test_import_staging_package_html_sets_manifest_and_staged_status(client, verified_user, _in_memory_db, tmp_path):
+    website_id = "staging-import-html"
+    local_path = _expected_import_root(website_id)
+    local_path.mkdir(parents=True, exist_ok=True)
+    _insert_website(_in_memory_db, verified_user["user_id"], website_id, str(local_path))
+
+    (local_path / "index.html").write_text("<html><body>keep me</body></html>", encoding="utf-8")
+    existing_page = local_path / "pages" / "about.html"
+    existing_page.parent.mkdir(parents=True, exist_ok=True)
+    existing_page.write_text("<html><body>old about</body></html>", encoding="utf-8")
+
+    payload = (
+        b"<html><head><style>body{color:#123456}</style></head>"
+        b"<body><h1>Imported</h1><script>console.log('html import')</script></body></html>"
+    )
+    response = client.post(
+        f"/api/v1/websites/{website_id}/import-staging-package",
+        headers=_auth_header(verified_user["token"]),
+        data={"entry_path": "pages/about.html"},
+        files={"file": ("way11.html", payload, "text/html")},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["saved"] is True
+    assert body["entry_path"] == "pages/about.html"
+    assert body["imported_files"] >= 3
+    resolved_root = Path(body["local_path"])
+
+    entry_file = resolved_root / "pages" / "about.html"
+    assert entry_file.exists()
+    html = entry_file.read_text(encoding="utf-8")
+    assert "<meta name=\"viewport\"" in html.lower()
+    assert "<style" not in html.lower()
+    assert "console.log('html import')" not in html
+    assert "assets/css/" in html
+    assert "assets/js/" in html
+    assert any(resolved_root.glob("assets/css/*.css"))
+    assert any(resolved_root.glob("assets/js/*.js"))
+
+    assert (resolved_root / "index.html").read_text(encoding="utf-8") == "<html><body>keep me</body></html>"
+
+    manifest = json.loads((resolved_root / "staging-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["entry_html"] == "pages/about.html"
+
+    db_row = _in_memory_db.fetchone(
+        "SELECT build_status, local_path FROM websites WHERE website_id = ?",
+        (website_id,),
+    )
+    assert db_row["build_status"] == "staged"
+    assert db_row["local_path"] == str(resolved_root)
+
+
+def test_import_staging_package_zip_extracts_assets_and_selects_index(client, verified_user, _in_memory_db, tmp_path):
+    website_id = "staging-import-zip"
+    local_path = _expected_import_root(website_id)
+    local_path.mkdir(parents=True, exist_ok=True)
+    _insert_website(_in_memory_db, verified_user["user_id"], website_id, str(local_path))
+
+    (local_path / "old.html").write_text("<html><body>stale</body></html>", encoding="utf-8")
+    (local_path / "assets" / "css").mkdir(parents=True, exist_ok=True)
+    (local_path / "assets" / "css" / "old.css").write_text("body{color:red}", encoding="utf-8")
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "site/index.html",
+            "<html><head><style>h1{color:#111}</style><script>console.log('zip import');</script></head>"
+            "<body><img src='images/logo.png'><h1>Zip</h1></body></html>",
+        )
+        zf.writestr("site/assets/css/main.css", "body{color:#111}")
+        zf.writestr("site/assets/js/app.js", "console.log('ok');")
+        zf.writestr("site/images/logo.png", b"logo-bytes")
+        zf.writestr("site/pages/about.html", "<html><body>about</body></html>")
+
+    response = client.post(
+        f"/api/v1/websites/{website_id}/import-staging-package",
+        headers=_auth_header(verified_user["token"]),
+        files={"file": ("bundle.zip", zbuf.getvalue(), "application/zip")},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["saved"] is True
+    assert body["entry_path"] == "index.html"
+    assert body["imported_files"] >= 3
+    resolved_root = Path(body["local_path"])
+
+    assert (resolved_root / "index.html").exists()
+    assert (resolved_root / "assets" / "css" / "main.css").exists()
+    assert (resolved_root / "assets" / "js" / "app.js").exists()
+    assert (resolved_root / "assets" / "images" / "logo.png").exists()
+    assert (resolved_root / "pages" / "about.html").exists()
+    assert not (resolved_root / "old.html").exists()
+    assert not (resolved_root / "assets" / "css" / "old.css").exists()
+
+    html = (resolved_root / "index.html").read_text(encoding="utf-8")
+    assert "<style" not in html.lower()
+    assert "console.log('zip import')" not in html
+    assert "assets/css/" in html
+    assert "assets/js/" in html
+    assert "assets/images/logo.png" in html
+
+
+def test_import_staging_package_zip_rejects_zip_slip(client, verified_user, _in_memory_db, tmp_path):
+    website_id = "staging-import-zip-slip"
+    local_path = tmp_path / "output" / "staging" / website_id
+    local_path.mkdir(parents=True, exist_ok=True)
+    _insert_website(_in_memory_db, verified_user["user_id"], website_id, str(local_path))
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../escape.html", "<html>bad</html>")
+        zf.writestr("index.html", "<html>ok</html>")
+
+    response = client.post(
+        f"/api/v1/websites/{website_id}/import-staging-package",
+        headers=_auth_header(verified_user["token"]),
+        files={"file": ("unsafe.zip", zbuf.getvalue(), "application/zip")},
+    )
+
+    assert response.status_code == 400
+    detail = str(response.json().get("detail") or "")
+    assert "unsafe" in detail.lower() or "escapes" in detail.lower()

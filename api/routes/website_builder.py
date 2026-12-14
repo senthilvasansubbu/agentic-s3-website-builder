@@ -2663,6 +2663,35 @@ async def delete_website(website_id: str, current_user: dict = Depends(require_a
         )
     if not site:
         raise HTTPException(status_code=404, detail="Website not found")
+
+    # Cascade delete related records before deleting the website
+    # This prevents orphaned data and foreign key constraint issues
+    related_tables = [
+        "monitor_checks",
+        "monitor_incidents",
+        "website_uploaded_images",
+        "website_uploaded_media",
+        "activity_log",
+        "payment_configs",
+        "cart_items",
+        "cart_categories",
+        "carts",
+        "orders",
+        "feedback",
+        "advertisements",
+        "coupons",
+        "notification_campaigns",
+        "products",
+        "product_categories",
+    ]
+
+    for table in related_tables:
+        db.execute(f"DELETE FROM {table} WHERE website_id = %s", (website_id,))
+
+    # Clear client_website_id for users linked to this website
+    db.execute("UPDATE users SET client_website_id = NULL WHERE client_website_id = %s", (website_id,))
+
+    # Finally, delete the website itself
     db.execute("DELETE FROM websites WHERE website_id = %s", (website_id,))
     _plan_limit_cache_bump(user_id, -1)
     return {"message": "Website deleted"}

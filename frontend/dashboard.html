@@ -942,6 +942,7 @@
       </div>
       <div id="stagingStatusBadge" style="padding-bottom:4px"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;padding-bottom:2px">
+        <button class="btn btn-secondary btn-sm" onclick="triggerStagingImportPicker()" id="stagingImportBtn" disabled title="Import an HTML/HTM file or a ZIP website package into staging">📦 Import HTML/ZIP</button>
         <button class="btn btn-secondary btn-sm" onclick="toggleStagingOverlay()" id="stagingEditBtn" disabled title="Toggle numbered section markers">🔢 Section Numbers</button>
         <button class="btn btn-secondary btn-sm" onclick="toggleAnchorVisibility()" id="stagingAnchorBtn" disabled title="Show/hide anchor name chips on sections">⚓ Anchors</button>
         <button class="btn btn-secondary btn-sm" onclick="toggleGlobalFonts()" id="stagingFontBtn" disabled title="Global font &amp; colour settings">🔤 Fonts</button>
@@ -956,6 +957,7 @@
         <button class="btn btn-primary btn-sm" onclick="goLive()" id="stagingGoLiveBtn" disabled>🚀 Go Live</button>
       </div>
     </div>
+    <input id="stagingImportInput" type="file" accept=".html,.htm,.zip" style="display:none" onchange="handleStagingImportSelected(event)">
 
     <!-- Global Font Panel (collapsed by default) -->
     <div id="globalFontPanel" style="display:none;background:rgba(99,102,241,.05);border:1px solid var(--border);border-top:none;padding:14px 20px;flex-wrap:wrap;gap:14px;align-items:flex-end">

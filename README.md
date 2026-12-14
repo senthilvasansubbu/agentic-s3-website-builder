@@ -9,6 +9,7 @@ AI-powered website generation platform built on FastAPI, with a multi-agent cont
 - [Codebase Audit](docs/007_CODEBASE_AUDIT.md)
 - [Deployment Verification](docs/010_DEPLOYMENT_VERIFICATION.md)
 - [Manual Test Guide](docs/004_MANUAL_TEST_GUIDE.md)
+- [Fallback Build Test Report](docs/015_fallback_build_test_report.md)
 
  - [Database ERM Diagram](docs/database-erm.md)
  - [Database Table Details](docs/database-table-details.md)
@@ -110,6 +111,7 @@ UVICORN_RELOAD=false
 Behavior and safety:
 
 - If HTTPS is not enabled, startup remains the same as before (HTTP on port 8000 by default).
+- If host `0.0.0.0` is not supported in your environment, startup automatically retries on `127.0.0.1`.
 - If HTTPS is enabled without cert paths, startup falls back to `certs/dev.key` and `certs/dev.crt`.
 - If no certs are available while HTTPS is enabled, startup fails fast with a clear error.
 - For test/prod behind Nginx/ALB/Ingress, continue terminating TLS at the proxy and run app HTTP internally unless your environment explicitly requires end-to-end TLS.
@@ -205,6 +207,12 @@ agentic-s3-website-builder/
 ├── output/                   # Generated/published site artifacts
 └── logs/                     # Runtime logs
 ```
+
+## Current Test Status
+
+- Fallback build regression coverage is now documented in [docs/015_fallback_build_test_report.md](docs/015_fallback_build_test_report.md).
+- The current API fallback suite was verified with `pytest -q tests/test_api_build_fallback.py` and passed through the full classification sweep.
+- The build route now normalizes web/social search outputs before appending them to the prompt context, and the API regression test waits for the background artifact before asserting success.
 
 ## Notes
 

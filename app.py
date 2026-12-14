@@ -530,10 +530,51 @@ async def root():
     return RedirectResponse(url="/login")
 
 
+def _run_uvicorn_with_host_fallback(
+    app_path: str,
+    host: str,
+    port: int,
+    reload: bool,
+    ssl_keyfile=None,
+    ssl_certfile=None,
+    run_func=None,
+):
+    """Run uvicorn and retry on localhost if 0.0.0.0 bind is not supported."""
+    if run_func is None:
+        import uvicorn
+
+        run_func = uvicorn.run
+
+    hosts_to_try = [host]
+    if host == "0.0.0.0":
+        hosts_to_try.append("127.0.0.1")
+
+    for i, candidate_host in enumerate(hosts_to_try):
+        try:
+            run_func(
+                app_path,
+                host=candidate_host,
+                port=port,
+                reload=reload,
+                ssl_keyfile=ssl_keyfile,
+                ssl_certfile=ssl_certfile,
+            )
+            break
+        except SystemExit as exc:
+            is_last_host = i == len(hosts_to_try) - 1
+            if exc.code == 1 and not is_last_host:
+                logging.warning(
+                    "Failed to bind to host %s on port %s; retrying with %s",
+                    candidate_host,
+                    port,
+                    hosts_to_try[i + 1],
+                )
+                continue
+            raise
+
+
 # ── Dev entrypoint ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    import uvicorn
-
     parser = argparse.ArgumentParser(description="Run the Agentic Website Builder API")
     parser.add_argument("--host", default=os.getenv("APP_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("APP_PORT", "8000")))
@@ -563,8 +604,8 @@ if __name__ == "__main__":
                 "or add local dev certs at certs/dev.key and certs/dev.crt."
             )
 
-    uvicorn.run(
-        "app:app",
+    _run_uvicorn_with_host_fallback(
+        app_path="app:app",
         host=args.host,
         port=args.port,
         reload=args.reload,

@@ -643,30 +643,30 @@ function appendChatMsg(text, role, id = '') {
     fixed = _ensure_responsive_css(fixed)
     return fixed
 
-def generate_static_fallback(user_requirements: str, theme_key: str = "modern") -> str:
+def generate_static_fallback(
+    user_requirements: str,
+    theme_key: str = "modern",
+    classification_label: str = "",
+    classification_services: list | None = None,
+) -> str:
     """Generate a content-rich static HTML website when no API key is available."""
     import re
     import urllib.parse
     from agents.crew import THEMES  # If THEMES is not yet modularized, keep this import
+
     t = THEMES.get(theme_key, THEMES["modern"])
-    # ── Extract hints from the prompt ─────────────────────────────────────────
+
     biz_name_match = re.search(r'WEBSITE NAME:\s*(.+)', user_requirements)
-    if biz_name_match:
-        biz_name = biz_name_match.group(1).strip()
-    else:
-        biz_name_match2 = re.search(r'Business Name:\s*(.+)', user_requirements)
-        biz_name = biz_name_match2.group(1).strip() if biz_name_match2 else "Business Name"
-    is_informational = bool(re.search(r'SITE TYPE:\s*Informational', user_requirements, re.I))
-    if "=== NON-CART CATALOG DIRECTIVE ===" in user_requirements:
-        is_informational = True
-    if re.search(r"Do NOT include Add to Cart|no 'Buy Now'|NO 'Buy Now'", user_requirements, re.I):
-        is_informational = True
+    biz_name = biz_name_match.group(1).strip() if biz_name_match else "Business Name"
+
     nav_links = []
     nav_header_match = re.search(r'NAVIGATION \(use exactly these items.*?\):\s*(.+)', user_requirements)
     if nav_header_match:
         nav_links = [n.strip() for n in nav_header_match.group(1).split('|') if n.strip()]
+
     logo_match = re.search(r'Brand Logo URL:\s*(https?://\S+)', user_requirements)
     logo_url = logo_match.group(1) if logo_match else ""
+
     site_images = [m.group(1) for m in re.finditer(r'(?m)^\s+\d+\. (https?://\S+)', user_requirements)]
     cats_raw = re.findall(r'^\s*- (.+?)(?:\n|$)', user_requirements, re.M)
     cats = []
@@ -678,27 +678,84 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
         if low.startswith('classification key:') or low.startswith('classification label:'):
             continue
         cats.append(val)
-    cats = cats[:8]
-    if not cats:
-        cats = ["Products", "Services", "Gallery", "Special Offers"]
+    cats = cats[:8] or ["Products", "Services", "Gallery", "Special Offers"]
+
     loc_match = re.search(r'Business Location:\s*(.+)', user_requirements)
     location = loc_match.group(1).strip() if loc_match else "123 Main Street, New York, NY 10001, USA"
     location = re.sub(r"\s+", " ", location).strip(" ,;")
     location_lines = [line.strip() for line in re.split(r"[\n;]", location) if line.strip()]
     location = location_lines[0] if location_lines else location
     map_query = urllib.parse.quote_plus(location)
+
     email_match = re.search(r'Business Email:\s*(\S+)', user_requirements)
-    email = email_match.group(1) if email_match else f"info@{biz_name.lower().replace(' ','')}.com"
+    email = email_match.group(1) if email_match else f"info@{biz_name.lower().replace(' ', '')}.com"
     phone_match = re.search(r'Business Phone:\s*(\S+)', user_requirements)
     phone = phone_match.group(1) if phone_match else "+1-555-000-0000"
     prefix_match = re.search(r'Reference Prefix:\s*([A-Z\-]+)', user_requirements)
     prefix = prefix_match.group(1) if prefix_match else "ORD"
+
     niche_kw = cats[0].lower().replace(' ', ',') if cats else 'business'
     hero_bg = site_images[0] if site_images else f"https://source.unsplash.com/featured/1400x900/?{niche_kw}"
     desc_match = re.search(r'Business Description:\s*(.+?)(?:\n\n|\Z)', user_requirements, re.S)
     description = desc_match.group(1).strip() if desc_match else user_requirements[:200]
-    # --- Classic single-block HTML generation (pre-modular) ---
-    html = f"""
+
+    classification_label = (classification_label or "").strip()
+    if not classification_label:
+        classification_match = re.search(r'Classification Label:\s*(.+)', user_requirements)
+        if classification_match:
+            classification_label = classification_match.group(1).strip()
+        elif re.search(r'classification\s*[:=]\s*', user_requirements, re.I):
+            alt_match = re.search(r'classification\s*[:=]\s*(.+)', user_requirements, re.I)
+            if alt_match:
+                classification_label = alt_match.group(1).strip()
+        elif re.search(r'classification label', user_requirements, re.I):
+            alt_match = re.search(r'classification label\s*(.+)', user_requirements, re.I)
+            if alt_match:
+                classification_label = alt_match.group(1).strip()
+
+    services = list(classification_services or [])
+    if not services:
+        services_match = re.search(r'Classification Services:\s*(.+)', user_requirements)
+        if services_match:
+            services = [s.strip() for s in services_match.group(1).split(',') if s.strip()]
+    services = services[:4]
+
+    primary = t.get("primary", "#667eea")
+    secondary = t.get("secondary", "#764ba2")
+    accent = t.get("accent", "#f093fb")
+    bg = t.get("bg", "#f5f7fa")
+    text = t.get("text", "#2d3748")
+    font_body = t.get("font_body", "'Inter', sans-serif")
+    font_heading = t.get("font_heading", "'Poppins', sans-serif")
+    gradient = t.get("gradient", f"linear-gradient(135deg, {primary} 0%, {secondary} 100%)")
+    radius = t.get("radius", "12px")
+    shadow = t.get("shadow", "0 4px 20px rgba(0,0,0,.08)")
+
+    nav_html = ""
+    if nav_links:
+        nav_items = "".join(
+            f"<li><a href='#{item.lower().replace(' ', '-')}' style='text-decoration:none;color:{primary};font-weight:600;font-size:1.1rem;'>{item}</a></li>"
+            for item in nav_links
+        )
+        nav_html = f"<nav style='text-align:center;margin:24px 0 32px 0;'><ul style='display:inline-flex;gap:32px;list-style:none;padding:0;margin:0;'>{nav_items}</ul></nav>"
+
+    sections_html = "".join(
+        f"<section id='{cat.lower().replace(' ', '-')}' style='padding:56px 0 40px 0;text-align:center;'><h3 style='font-size:1.5rem;font-weight:600;color:{primary};margin-bottom:12px;'>{cat}</h3><p style='max-width:600px;margin:0 auto 0 auto;color:{text};font-size:1.08rem;'>Explore our {cat.lower()} and discover more.</p></section>"
+        for cat in cats
+    )
+
+    services_html = ""
+    if services:
+        service_items = "".join(f"<li>{svc}</li>" for svc in services)
+        services_html = (
+            f"<div style='margin-top:24px;padding:20px;border-radius:{radius};background:rgba(255,255,255,0.9);max-width:700px;margin-left:auto;margin-right:auto;'>"
+            f"<h3 style='font-size:1.1rem;font-weight:700;margin:0 0 12px 0;color:{primary};'>Suggested services</h3>"
+            f"<ul style='margin:0;padding-left:20px;color:{text};text-align:left;'>{service_items}</ul></div>"
+        )
+
+    logo_html = f"<img src='{logo_url}' alt='Logo' style='height:64px;margin-bottom:8px;'/>" if logo_url else ""
+
+    return f"""
     <!DOCTYPE html>
     <html lang='en'>
     <head>
@@ -706,8 +763,30 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
         <meta name='viewport' content='width=device-width, initial-scale=1.0'>
         <title>{biz_name}</title>
         <style>
+        :root {{
+            --primary: {primary};
+            --secondary: {secondary};
+            --accent: {accent};
+            --bg: {bg};
+            --text: {text};
+            --body-font: {font_body};
+            --heading-font: {font_heading};
+            --radius: {radius};
+            --shadow: {shadow};
+            --gradient: {gradient};
+        }}
+        body {{
+            margin: 0;
+            padding: 0;
+            font-family: var(--body-font);
+            background: var(--bg);
+            color: var(--text);
+        }}
+        h1, h2, h3 {{
+            font-family: var(--heading-font);
+        }}
         .join-community-section {{
-            background: #728cf7;
+            background: var(--gradient);
             padding: 64px 0 60px 0;
             text-align: center;
             position: relative;
@@ -727,7 +806,7 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
         .join-community-form {{
             background: #fff;
             border-radius: 16px;
-            box-shadow: 0 4px 24px rgba(0,0,0,0.08);
+            box-shadow: var(--shadow);
             display: inline-block;
             padding: 36px 32px 32px 32px;
             max-width: 400px;
@@ -745,10 +824,10 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
             color: #333;
         }}
         .join-community-form button {{
-            background: #f7b2fa;
+            background: var(--accent);
             color: #fff;
             border: none;
-            border-radius: 8px;
+            border-radius: var(--radius);
             padding: 12px 32px;
             font-size: 1rem;
             font-weight: 700;
@@ -756,7 +835,7 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
             transition: background 0.2s;
         }}
         .join-community-form button:hover {{
-            background: #e48be6;
+            filter: brightness(0.95);
         }}
         @media (max-width: 600px) {{
             .join-community-form {{
@@ -770,14 +849,16 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
         </style>
     </head>
     <body style='margin:0;padding:0;'>
-        <div style='text-align:center;margin:32px 0 0 0;'>" + (f"<img src='{logo_url}' alt='Logo' style='height:64px;margin-bottom:8px;'/>" if logo_url else "") + "</div>
-        <h1 style='text-align:center;font-size:2.2rem;margin:8px 0 0 0;font-family:sans-serif;'>{biz_name}</h1>
-        " + ("<nav style='text-align:center;margin:24px 0 32px 0;'><ul style='display:inline-flex;gap:32px;list-style:none;padding:0;margin:0;'>" + ''.join([f"<li><a href='#{n.lower().replace(' ','-')}' style='text-decoration:none;color:#728cf7;font-weight:600;font-size:1.1rem;'>{n}</a></li>" for n in nav_links]) + "</ul></nav>" if nav_links else "") + "
-        <section style='background:linear-gradient(90deg,#728cf7 60%,#f7b2fa 100%);color:#fff;padding:64px 0 48px 0;text-align:center;'>
+        <div style='text-align:center;margin:32px 0 0 0;'>{logo_html}</div>
+        <h1 style='text-align:center;font-size:2.2rem;margin:8px 0 0 0;color:{primary};'>{biz_name}</h1>
+        <p style='text-align:center;color:{text};margin:8px 0 0 0;'>Theme: {t['label']} · Classification: {classification_label or 'General'}</p>
+        {nav_html}
+        <section style='background:var(--gradient);color:#fff;padding:64px 0 48px 0;text-align:center;'>
             <h2 style='font-size:2rem;font-weight:700;margin-bottom:18px;'>{description}</h2>
-            <img src='{hero_bg}' alt='Hero Image' style='max-width:90vw;width:600px;border-radius:18px;box-shadow:0 4px 32px rgba(0,0,0,0.10);margin:32px auto 0 auto;display:block;'>
+            <img src='{hero_bg}' alt='Hero Image' style='max-width:90vw;width:600px;border-radius:18px;box-shadow:var(--shadow);margin:32px auto 0 auto;display:block;'>
+            {services_html}
         </section>
-        " + ''.join([f"<section id='{cat.lower().replace(' ','-')}' style='padding:56px 0 40px 0;text-align:center;'><h3 style='font-size:1.5rem;font-weight:600;color:#728cf7;margin-bottom:12px;'>{cat}</h3><p style='max-width:600px;margin:0 auto 0 auto;color:#444;font-size:1.08rem;'>Explore our {cat.lower()} and discover more.</p></section>" for cat in cats]) + "
+        {sections_html}
         <section class='join-community-section'>
             <h2>Join Our Community</h2>
             <p>Join our community and receive writing tips, updates on workshops, and exclusive content straight to your inbox.</p>
@@ -798,8 +879,6 @@ def generate_static_fallback(user_requirements: str, theme_key: str = "modern") 
     </body>
     </html>
     """
-    return html
-
 def sync_legacy_entrypoint(site_dir: str, html_code: str) -> None:
     """Legacy entrypoint sync is no longer needed with root-level legacy output."""
     return
@@ -1024,6 +1103,7 @@ def build_website(
     import requests
     from urllib.parse import urlparse
     from agents.crew import logger, settings, _with_retry, _MAX_RETRIES
+    from agents.requirements_analyst import CLASSIFICATION_ALIASES, CLASSIFICATION_SERVICES
     from tools.html_generator import generate_html
     from .wb_websitebuilder import (
         enforce_generated_html_spec,
@@ -1034,6 +1114,11 @@ def build_website(
     )
     trace_id = str(os.urandom(8).hex())[:8]
     t0 = time.time()
+    fallback_services = []
+    if classification:
+        normalized = CLASSIFICATION_ALIASES.get(classification, classification)
+        fallback_services = CLASSIFICATION_SERVICES.get(normalized, CLASSIFICATION_SERVICES.get("generic", []))[:4]
+
     logger.info("[%s] ▶ build_website START  project=%r  ai=%s  mode=%s  target=%s",
                 trace_id, project_name or "(auto)",
                 "enabled" if settings.OPENAI_API_KEY else "disabled (fallback)",
@@ -1044,7 +1129,12 @@ def build_website(
     if not settings.OPENAI_API_KEY:
         logger.warning("[%s] ⚠  No OPENAI_API_KEY — generating static fallback", trace_id)
         t1 = time.time()
-        html_code = generate_static_fallback(user_requirements, theme_key=theme_key)
+        html_code = generate_static_fallback(
+            user_requirements,
+            theme_key=theme_key,
+            classification_label=classification_label,
+            classification_services=fallback_services,
+        )
         html_code = _ensure_responsive_css(html_code)
         filepath = generate_html({}, html_code, project_name, page_name="index", output_target=output_target)
         # Reuse the exact directory chosen by generate_html during this run.
@@ -1088,7 +1178,12 @@ def build_website(
         )
     except Exception as exc:
         logger.error("[%s] ❌ CrewAI failed after %d retries: %s — falling back to static", trace_id, _MAX_RETRIES, exc)
-        html_code = generate_static_fallback(user_requirements, theme_key=theme_key)
+        html_code = generate_static_fallback(
+            user_requirements,
+            theme_key=theme_key,
+            classification_label=classification_label,
+            classification_services=fallback_services,
+        )
         html_code = _ensure_responsive_css(html_code)
         filepath = generate_html({}, html_code, project_name, page_name="index", output_target=output_target)
         # Reuse the exact directory chosen by generate_html during this run.
