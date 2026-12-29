@@ -92,3 +92,14 @@ def test_build_prompt_enables_booking_form_with_prefix():
     assert "BOOKING/ORDER FORM MODE: ENABLED" in prompt
     assert "Order/Booking Reference Prefix: BK" in prompt
     assert "DOMAIN-SPECIFIC BOOKING/INQUIRY SERVICES" in prompt
+
+
+def test_crew_tasks_receive_full_specification_and_do_not_require_fake_reviews():
+    from agents.wb_websitebuilder import create_website_crew
+
+    crew = create_website_crew()
+    specification = "WEBSITE NAME: Example Opticals\nBusiness Niche / Industry: Eyeglasses"
+    for task in crew.tasks:
+        task.interpolate_inputs_and_add_conversation_history({"user_requirements": specification})
+        assert specification in task.description
+        assert "Do NOT invent testimonials" in task.description

@@ -23,7 +23,7 @@ designer_agent = Agent(
     - For each image placeholder: a precise Unsplash search keyword (e.g. "artisan bakery bread")
     - Booking/enquiry form fields relevant to the business type
     - Contact details: address, phone, email, opening hours
-    - 3 realistic customer testimonials written for this specific niche
+    - Customer testimonials only when supplied in the requirements; never invent reviews
     - Footer: columns, links, newsletter copy, social media platforms
 
     CRITICAL RULES:

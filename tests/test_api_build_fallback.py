@@ -6,6 +6,30 @@ from fastapi.testclient import TestClient
 from tools.theme_builder import THEMES
 
 
+def test_build_narrative_detects_niche_mismatch_and_counts_sections(tmp_path):
+    from api.routes.website_builder import _generate_build_narrative
+
+    (tmp_path / "index.html").write_text(
+        '<html><body><section>Organic vegetables</section><section>Recipes</section></body></html>',
+        encoding="utf-8",
+    )
+    narrative = _generate_build_narrative(
+        "site", {"niche": "Eye Glasses and Frames"},
+        {"reference_urls": ["https://example.com"], "failed_reference_urls": ["https://example.com"]},
+        str(tmp_path),
+    )
+    checks = {check["name"]: check for check in narrative["checks"]}
+    assert checks["Domain Relevance in Output"]["blocking"] is True
+    assert "Detected 2" in checks["Output Structure"]["details"]
+    assert checks["Reference Fetch Coverage"]["status"] == "warning"
+
+    (tmp_path / "index.html").write_text('<section>Eyeglasses and frames</section>', encoding="utf-8")
+    narrative = _generate_build_narrative("site", {"niche": "Eye Glasses and Frames"}, {}, str(tmp_path))
+    relevance = next(check for check in narrative["checks"] if check["name"] == "Domain Relevance in Output")
+    assert relevance["status"] == "pass"
+    assert relevance["blocking"] is False
+
+
 @pytest.fixture()
 def client(_in_memory_db):
     from unittest.mock import patch

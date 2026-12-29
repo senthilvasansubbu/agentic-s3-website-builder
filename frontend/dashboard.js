@@ -11,6 +11,7 @@ let planFeatures = {};  // populated on init from /payments/plan-features
 let __lastPlanFeaturesChange = 0;
 let websites = [];
 let __lastWebsitesChange = 0;
+let stagingBuilds = [];
 
 function _setCurrentUser(val) {
   const now = Date.now();
@@ -478,8 +479,17 @@ function _initImportFlowStepper() {
 // ── Helpers ────────────────────────────────────────────────────────────────
 /** Fetch all websites for the current user (unwraps paginated envelope). */
 async function _fetchMyWebsites() {
-  const data = await apiFetch('/websites/my?limit=200') || {};
-  return Array.isArray(data) ? data : (data.items || []);
+  const first = await apiFetch('/websites/my?limit=200&page=1') || {};
+  stagingBuilds = Array.isArray(first.staging_builds) ? first.staging_builds : [];
+  if (Array.isArray(first)) return first;
+  const items = [...(first.items || [])];
+  const pages = Number(first.pages) || 1;
+  for (let page = 2; page <= pages; page++) {
+    const data = await apiFetch(`/websites/my?limit=200&page=${page}`);
+    if (!data) break;
+    items.push(...(data.items || []));
+  }
+  return items;
 }
 
 // ── Overview ───────────────────────────────────────────────────────────────
@@ -570,6 +580,9 @@ function refreshRow(id) {
 }
 
 function siteRow(w) {
+  const pathParts = String(w.local_path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const stagingIndex = pathParts.lastIndexOf('staging');
+  const stagingFolder = stagingIndex >= 0 ? pathParts[stagingIndex + 1] : pathParts[pathParts.length - 1];
   const domainDisplay = w.domain
     ? `<a href="https://${w.domain.replace(/^https?:\/\//,'')}" target="_blank" style="color:var(--accent);font-size:.85rem">${w.domain}</a>`
     : `<span style="color:var(--muted);font-size:.82rem">Not set</span>`;
@@ -578,19 +591,20 @@ function siteRow(w) {
   const isInactive = w.status === 'inactive';
   return `<tr id="row-${w.website_id}" style="${isInactive?'opacity:.6':''}">
     <td style="font-weight:600">${w.name || '—'}</td>
+    <td>${_esc(stagingFolder || '—')}</td>
     <td>${domainDisplay}</td>
     <td style="text-transform:capitalize">${w.theme || '—'}</td>
     <td>${featureBadges(w)}</td>
     <td id="status-${w.website_id}">${statusBadge(w.status, w.build_status)}</td>
     <td style="color:var(--muted);font-size:.82rem;white-space:nowrap">${dateStr}</td>
     <td style="color:var(--muted);font-size:.82rem;white-space:nowrap">${changedStr}</td>
-    <td id="actions-${w.website_id}" style="white-space:nowrap">
+    <td id="actions-${w.website_id}"><div class="site-actions">
       <button class="btn btn-secondary btn-sm" ${isInactive?'disabled title="Activate the website to view"':"onclick=\"viewSite('" + w.website_id + "')\" title=\"Open website\""}>👁 View</button>
-      <button class="btn btn-secondary btn-sm" style="margin-left:4px" ${isInactive?'disabled title="Activate the website to edit"':"onclick=\"editSite('" + w.website_id + "')\" title=\"Edit details\""}>✏️ Edit</button>
-      <button class="btn btn-secondary btn-sm" style="margin-left:4px" onclick="openStorageSettings('${w.website_id}')" title="Per-website image storage settings">🗂 Storage</button>
-      <button class="btn ${isInactive?'btn-primary':'btn-secondary'} btn-sm" style="${!isInactive?'margin-left:4px':''}" onclick="deactivateSite('${w.website_id}','${w.status}')">${isInactive?'▶ Activate':'⏸ Deactivate'}</button>
-      <button class="btn btn-danger btn-sm" style="margin-left:4px" ${!isInactive?'disabled title="Deactivate the website first to delete"':'title="Delete permanently"'} onclick="${isInactive?`deleteSite('${w.website_id}')`:'void(0)'}">🗑 Delete</button>
-    </td>
+      <button class="btn btn-secondary btn-sm" ${isInactive?'disabled title="Activate the website to edit"':"onclick=\"editSite('" + w.website_id + "')\" title=\"Edit details\""}>✏️ Edit</button>
+      <button class="btn btn-secondary btn-sm" onclick="openStorageSettings('${w.website_id}')" title="Per-website image storage settings">🗂 Storage</button>
+      <button class="btn ${isInactive?'btn-primary':'btn-secondary'} btn-sm" onclick="deactivateSite('${w.website_id}','${w.status}')">${isInactive?'▶ Activate':'⏸ Deactivate'}</button>
+      <button class="btn btn-danger btn-sm" ${!isInactive?'disabled title="Deactivate the website first to delete"':'title="Delete permanently"'} onclick="${isInactive?`deleteSite('${w.website_id}')`:'void(0)'}">🗑 Delete</button>
+    </div></td>
   </tr>`;
 }
 
@@ -630,16 +644,40 @@ function editSite(id) {
 
 async function saveEditSite() {
   const id = document.getElementById('editSiteId').value;
+  const selectedTheme = document.getElementById('editSiteTheme').value;
+  const existingSite = websites.find(site => site.website_id === id);
   const payload = {
     name:   document.getElementById('editSiteName').value.trim() || undefined,
     domain: document.getElementById('editSiteDomain').value.trim() || undefined,
-    theme:  document.getElementById('editSiteTheme').value || undefined,
+    theme:  selectedTheme && selectedTheme !== existingSite?.theme ? selectedTheme : undefined,
   };
   const r = await fetch(`${API}/websites/${id}`, {
     method: 'PATCH', headers: { ...headers(), 'Content-Type':'application/json' },
     body: JSON.stringify(payload)
   });
   if (r.ok) {
+    const result = await r.json();
+    if (result.theme_applied) {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const channel = new BroadcastChannel(`wb-theme-${id}`);
+        channel.postMessage({ theme: payload.theme });
+        channel.close();
+      }
+      if (typeof stagedWebsiteId !== 'undefined' && stagedWebsiteId === id) {
+        try {
+          const doc = document.getElementById('stagingIframe')?.contentDocument;
+          doc?.querySelectorAll('link[rel~="stylesheet"]').forEach(link => {
+            const url = new URL(link.href, doc.baseURI);
+            if (url.origin === window.location.origin) {
+              url.searchParams.set('wb_theme', Date.now());
+              link.href = url.href;
+            }
+          });
+        } catch (error) {
+          console.debug('Unable to refresh staging theme:', error);
+        }
+      }
+    }
     toast('Website updated ✅');
     closeModal('editSiteModal');
     // Update in-memory and refresh just this row
@@ -652,7 +690,8 @@ async function saveEditSite() {
     }
     refreshRow(id);
   } else {
-    toast('Update failed', false);
+    const error = await r.json().catch(() => ({}));
+    toast(error.detail || 'Update failed', false);
   }
 }
 
@@ -883,11 +922,29 @@ async function loadAllSites() {
   _setWebsites(await _fetchMyWebsites());
   const tbody = document.getElementById('allSitesBody');
   if (!tbody) return;
-  if (!websites.length) {
-    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:24px">No websites yet — <a href="javascript:showPage('build')" style="color:var(--accent)">build one now</a>!</td></tr>`;
+  if (!websites.length && !stagingBuilds.length) {
+    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:24px">No websites yet — <a href="javascript:showPage('build')" style="color:var(--accent)">build one now</a>!</td></tr>`;
     return;
   }
   tbody.innerHTML = websites.map(siteRow).join('');
+  for (const build of stagingBuilds) {
+    const row = document.createElement('tr');
+    for (const value of [build.name, build.name, 'Not set', '—', '—', 'Staging build', '—', '—']) {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.appendChild(cell);
+    }
+    const actions = document.createElement('td');
+    const view = document.createElement('a');
+    view.className = 'btn btn-secondary btn-sm';
+    view.href = build.url;
+    view.target = '_blank';
+    view.rel = 'noopener noreferrer';
+    view.textContent = 'View';
+    actions.appendChild(view);
+    row.appendChild(actions);
+    tbody.appendChild(row);
+  }
 }
 
 // ── Build Website ──────────────────────────────────────────────────────────
@@ -5648,7 +5705,9 @@ function openSecEditor(idx) {
 
     let bgUrl = '';
     let bgUrls = [];
-    let bgColorInput = '#ffffff';
+    let bgOpacity = 100;
+    let bgGradient = '';
+    let bgTarget = null;
     let carouselEnabled = false;
     let carouselIntervalSec = 5;
     let carouselStyle = 'slide-left';
@@ -5657,24 +5716,26 @@ function openSecEditor(idx) {
 
     if (!isMediaCardCarousel && !isImageCollage) {
       // ── Background editor (shown for standard sections) ───────────────────
-      const bgTarget = _bgTarget(el);
+      bgTarget = _bgTarget(el);
       const computed = iframeView.getComputedStyle(bgTarget);
       const bgImage  = computed.backgroundImage !== 'none' ? computed.backgroundImage : (bgTarget.style.backgroundImage || '');
-      const bgColor  = bgTarget.style.backgroundColor || computed.backgroundColor || '';
+      const bgColor  = computed.backgroundColor || '';
       const bgUrlMatch = bgImage.match(/url\(["']?([^"')]+)["']?\)/);
+      bgGradient = /(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(bgImage) && bgTarget.dataset.wbBgCarousel !== 'on' ? bgImage : '';
+      const alphaMatch = bgColor.match(/rgba\([^)]*,\s*([\d.]+)\s*\)$/i);
+      bgOpacity = alphaMatch ? Math.round(Number(alphaMatch[1]) * 100) : (bgColor === 'transparent' ? 0 : 100);
       bgUrl = _normalizeStagingAssetUrl(bgUrlMatch ? bgUrlMatch[1] : '');
       const carouselRaw = bgTarget.dataset.wbBgCarouselUrls || '';
       bgUrls = carouselRaw
         ? carouselRaw.split('||').map(s => _normalizeStagingAssetUrl(s.trim())).filter(Boolean)
         : (bgUrl ? [bgUrl] : []);
-      bgColorInput = _rgbToHex((bgColor && bgColor !== 'rgba(0, 0, 0, 0)' && bgColor !== 'transparent') ? bgColor : '#ffffff');
       carouselEnabled = bgUrls.length > 1;
       carouselIntervalSec = Math.max(2, Math.round((parseInt(bgTarget.dataset.wbBgIntervalMs || '5000', 10) || 5000) / 1000));
       carouselStyle = bgTarget.dataset.wbBgStyle || 'slide-left';
       carouselSpeedMs = Math.max(250, parseInt(bgTarget.dataset.wbBgSpeedMs || '900', 10) || 900);
       bgMotion = bgTarget.dataset.wbBgMotion || 'none';
       const sectionLabel = activeSectionIndex !== null && stagingSections[activeSectionIndex] ? stagingSections[activeSectionIndex].label : 'Section';
-      htmlChunks.push(_bgField(bgUrl, bgColor, bgUrls, carouselEnabled, carouselIntervalSec, carouselStyle, carouselSpeedMs, bgMotion, sectionLabel, activeSectionIndex));
+      htmlChunks.push(_bgField(bgUrl, bgColor, bgUrls, carouselEnabled, carouselIntervalSec, carouselStyle, carouselSpeedMs, bgMotion, sectionLabel, activeSectionIndex, bgGradient, bgOpacity));
     }
 
     if (htmlChunks.length === 0) {
@@ -5683,6 +5744,7 @@ function openSecEditor(idx) {
       // Single innerHTML write — eliminates O(n²) DOM rebuilds from repeated +=
       fields.innerHTML = htmlChunks.join('');
       if (!isMediaCardCarousel && !isImageCollage) {
+        _syncBgGradientControls();
         _refreshBgNameList();
         loadExistingBgImages();
       }
@@ -5738,6 +5800,7 @@ function openSecEditor(idx) {
     fields._gridMeta = gridMeta;
     fields._collageMeta = collageMeta;
     fields._heroMeta = heroMeta;
+    fields._heroLayoutInit = _heroLayoutState(fields);
     fields._sectionAnchorMeta = sectionAnchorMeta;
     fields._sectionAnchorInit = {
       anchorName: String(el.dataset?.wbAnchorName || '').trim() || _friendlyAnchorName(el.id || sectionEntry.baseLabel || 'section'),
@@ -5745,6 +5808,7 @@ function openSecEditor(idx) {
       baseLabel: sectionEntry.baseLabel || 'Section',
     };
     fields._sectionBoxMeta = sectionBoxMeta;
+    fields._bgTarget = bgTarget;
     fields._sectionBoxInit = {
       borderStyle,
       borderColor,
@@ -5753,19 +5817,7 @@ function openSecEditor(idx) {
       widthPct: Math.round(widthPct),
       align,
     };
-    fields._bgInit = {
-      urls: bgUrls.slice(),
-      url: _normalizeStagingAssetUrl(bgUrl || ''),
-      color: bgColorInput,
-      opacity: 100,
-      size: document.getElementById('secBgSize')?.value || 'cover',
-      overlay: 0,
-      carouselEnabled,
-      interval: carouselIntervalSec,
-      style: carouselStyle,
-      speed: carouselSpeedMs,
-      motion: bgMotion,
-    };
+    fields._bgInit = _readBgPanelState();
     fields._imgFidToEl = _imgFidToEl;
     fields._isMediaCardCarousel = isMediaCardCarousel;
     _imgFidToEl.forEach((imgEl, fid) => {
@@ -5874,7 +5926,59 @@ function addAllianceRowToActiveSection() {
   toast('Alliance row added — click 💾 Save to persist');
 }
 
-function _bgField(bgUrl, bgColor, bgUrls = [], carouselEnabled = false, carouselIntervalSec = 5, carouselStyle = 'slide-left', carouselSpeedMs = 900, bgMotion = 'none', sectionLabel = 'Section', secIdx = 0) {
+function _parseVisualGradient(value) {
+  const match = String(value || '').trim().match(/^(linear|radial)-gradient\((.*)\)$/i);
+  if (!match) return null;
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  for (let index = 0; index < match[2].length; index++) {
+    const char = match[2][index];
+    if (char === '(') depth++;
+    else if (char === ')') depth--;
+    else if (char === ',' && depth === 0) {
+      parts.push(match[2].slice(start, index).trim());
+      start = index + 1;
+    }
+    if (depth < 0) return null;
+  }
+  if (depth !== 0) return null;
+  parts.push(match[2].slice(start).trim());
+  const type = match[1].toLowerCase();
+  let angle = 180;
+  if (parts.length === 3) {
+    const direction = parts.shift().toLowerCase();
+    if (type === 'radial') {
+      if (direction !== 'circle') return null;
+    } else {
+      const degrees = direction.match(/^(-?(?:\d+(?:\.\d+)?|\.\d+))deg$/);
+      const directions = { 'to top': 0, 'to right': 90, 'to bottom': 180, 'to left': 270 };
+      if (degrees) angle = ((Number(degrees[1]) % 360) + 360) % 360;
+      else if (direction in directions) angle = directions[direction];
+      else return null;
+    }
+  } else if (parts.length !== 2 || type === 'radial') return null;
+
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+  const stops = parts.map((part, index) => {
+    const stop = part.match(/^(#[\da-f]{3,8}|rgba?\([^()]*\)|[a-z]+)(?:\s+(-?(?:\d+(?:\.\d+)?|\.\d+))%)?$/i);
+    if (!stop || !CSS.supports('color', stop[1]) || stop[1].toLowerCase() === 'currentcolor') return null;
+    context.fillStyle = '#010203';
+    context.fillStyle = stop[1];
+    const color = context.fillStyle;
+    context.fillStyle = '#040506';
+    context.fillStyle = stop[1];
+    if (context.fillStyle !== color) return null;
+    const position = stop[2] === undefined ? (index ? 100 : 0) : Number(stop[2]);
+    if (!/^#[\da-f]{6}$/i.test(color) || position < 0 || position > 100) return null;
+    return { color, position };
+  });
+  return stops.every(Boolean) ? { type, angle, stops } : null;
+}
+
+function _bgField(bgUrl, bgColor, bgUrls = [], carouselEnabled = false, carouselIntervalSec = 5, carouselStyle = 'slide-left', carouselSpeedMs = 900, bgMotion = 'none', sectionLabel = 'Section', secIdx = 0, bgGradient = '', bgOpacity = 100) {
   const urls = (Array.isArray(bgUrls) ? bgUrls : []).filter(Boolean);
   const resolvedUrls = urls.length ? urls : (bgUrl ? [bgUrl] : []);
   const firstUrl = resolvedUrls[0] || '';
@@ -5898,7 +6002,43 @@ function _bgField(bgUrl, bgColor, bgUrls = [], carouselEnabled = false, carousel
       <div style="margin-bottom:5px"><strong>🔄 Carousel:</strong> <span style="color:var(--muted)">${carouselEnabled ? `Enabled • ${resolvedUrls.length} imgs • ${carouselStyle}` : 'Disabled'}</span></div>
       <div><strong>✨ Motion:</strong> <span style="color:var(--muted)">${bgMotion === 'none' ? 'None' : bgMotion.charAt(0).toUpperCase() + bgMotion.slice(1)}</span></div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+    <label for="secBgFill" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Background fill</label>
+    <select id="secBgFill" onchange="_setBgFillMode()" style="width:100%;padding:6px 8px;margin-bottom:8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">
+      <option value="solid" ${!bgGradient && !firstUrl ? 'selected' : ''}>Solid colour</option>
+      <option value="gradient" ${bgGradient ? 'selected' : ''}>Gradient</option>
+      <option value="image" ${!bgGradient && firstUrl ? 'selected' : ''}>Image</option>
+    </select>
+    <div id="secBgGradientFields" style="display:${bgGradient ? 'block' : 'none'};margin-bottom:8px">
+      <label for="secBgGradientPreset" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Gradient preset</label>
+      <select id="secBgGradientPreset" onchange="_setBgGradientPreset(this.value)" style="width:100%;padding:6px 8px;margin-bottom:6px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">
+        <option value="">Custom / existing</option>
+        <option value="linear-gradient(135deg, #667eea, #764ba2)">Linear</option>
+        <option value="radial-gradient(circle, #667eea, #764ba2)">Radial</option>
+      </select>
+      <div id="secBgGradientPreview" role="img" aria-label="Gradient preview" style="height:36px;border:1px solid var(--border);border-radius:5px;margin-bottom:8px"></div>
+      <div id="secBgGradientCustomNotice" style="display:none;color:var(--muted);font-size:.7rem;margin-bottom:8px">Custom gradient. Choosing a preset replaces it.</div>
+      <fieldset id="secBgGradientVisual" style="border:0;padding:0;margin:0;min-width:0">
+        <div id="secBgGradientAngleRow" style="margin-bottom:8px">
+          <label for="secBgGradientAngle" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Direction (degrees)</label>
+          <div style="display:flex;align-items:center;gap:8px">
+            <input id="secBgGradientAngleRange" aria-label="Direction slider" type="range" min="0" max="360" step="1" oninput="document.getElementById('secBgGradientAngle').value=this.value;_applyBgGradientControls()" style="flex:1;min-width:0">
+            <input id="secBgGradientAngle" type="number" min="0" max="360" step="any" oninput="_applyBgGradientControls()" style="width:68px;padding:5px;background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--text)">
+          </div>
+        </div>
+        ${[1, 2].map(index => `<div style="display:flex;align-items:end;gap:8px;margin-bottom:8px">
+          <div><label for="secBgGradientColor${index}" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Colour ${index}</label>
+            <input id="secBgGradientColor${index}" type="color" oninput="_applyBgGradientControls()" style="width:42px;height:32px;padding:2px;border:1px solid var(--border);border-radius:5px;background:var(--bg)"></div>
+          <div style="flex:1;min-width:0"><label for="secBgGradientStop${index}" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Position ${index} (%)</label>
+            <div style="display:flex;align-items:center;gap:8px"><input id="secBgGradientStopRange${index}" type="range" min="0" max="100" step="1" aria-label="Position ${index} slider" oninput="document.getElementById('secBgGradientStop${index}').value=this.value;_applyBgGradientControls()" style="flex:1;min-width:0">
+            <input id="secBgGradientStop${index}" type="number" min="0" max="100" step="any" oninput="_applyBgGradientControls()" style="width:62px;padding:5px;background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--text)"></div></div>
+        </div>`).join('')}
+      </fieldset>
+      <details id="secBgGradientAdvanced"><summary style="font-size:.7rem;color:var(--muted);cursor:pointer;margin-bottom:4px">Advanced CSS</summary>
+        <label for="secBgGradient" style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Gradient CSS</label>
+        <textarea id="secBgGradient" rows="3" oninput="this.setCustomValidity('');_syncBgGradientControls();_previewBgDebounced()" style="width:100%;box-sizing:border-box;padding:6px 8px;background:var(--bg);border:1.5px solid var(--border);border-radius:6px;color:var(--text);font-size:.78rem">${_esc(bgGradient || 'linear-gradient(135deg, #667eea, #764ba2)')}</textarea>
+      </details>
+    </div>
+    <div id="secBgSolidFields" style="display:${bgGradient || firstUrl ? 'none' : 'flex'};gap:8px;align-items:center;margin-bottom:8px">
       <div>
         <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Colour</label>
         <input type="color" id="secBgColor" value="${_esc(hexColor)}" oninput="_previewBgDebounced()" onchange="previewBg()"
@@ -5906,9 +6046,9 @@ function _bgField(bgUrl, bgColor, bgUrls = [], carouselEnabled = false, carousel
       </div>
       <div style="flex:1">
         <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Colour opacity</label>
-        <input type="range" id="secBgOpacity" min="0" max="100" value="100" oninput="document.getElementById('secBgOpacityVal').textContent=this.value+'%';_previewBgDebounced()"
+        <input type="range" id="secBgOpacity" min="0" max="100" value="${bgOpacity}" oninput="document.getElementById('secBgOpacityVal').textContent=this.value+'%';_previewBgDebounced()"
           style="width:100%">
-        <span id="secBgOpacityVal" style="font-size:.7rem;color:var(--muted)">100%</span>
+        <span id="secBgOpacityVal" style="font-size:.7rem;color:var(--muted)">${bgOpacity}%</span>
       </div>
     </div>
     <label style="font-size:.7rem;color:var(--muted);display:block;margin-bottom:3px">Background images</label>
@@ -6827,6 +6967,7 @@ function addSelectedExistingBgImage() {
   if (ta) ta.value = urls.join('\n');
   const single = document.getElementById('secBgUrl');
   if (single && !single.value) single.value = urls[0] || '';
+  _selectBgImageFill();
   _syncBgStrip();
   _refreshBgNameList();
   _previewBgDebounced();
@@ -6884,15 +7025,14 @@ function _parseBgUrls() {
     .filter((v, i, arr) => arr.indexOf(v) === i);
 }
 
-function _isBgPanelDirty(fieldsEl) {
-  const init = fieldsEl?._bgInit;
-  if (!init) return false;
-
-  const cur = {
+function _readBgPanelState() {
+  return {
     urls: _parseBgUrls(),
     url: _normalizeStagingAssetUrl(document.getElementById('secBgUrl')?.value?.trim() || ''),
     color: document.getElementById('secBgColor')?.value || '#ffffff',
-    opacity: parseInt(document.getElementById('secBgOpacity')?.value || '100', 10) || 100,
+    opacity: parseInt(document.getElementById('secBgOpacity')?.value ?? '100', 10),
+    fill: document.getElementById('secBgFill')?.value || 'solid',
+    gradient: document.getElementById('secBgGradient')?.value || '',
     size: document.getElementById('secBgSize')?.value || 'cover',
     overlay: parseInt(document.getElementById('secBgOverlay')?.value || '0', 10) || 0,
     carouselEnabled: !!document.getElementById('secBgCarouselEnabled')?.checked,
@@ -6901,6 +7041,12 @@ function _isBgPanelDirty(fieldsEl) {
     speed: Math.max(250, parseInt(document.getElementById('secBgSpeed')?.value || '900', 10) || 900),
     motion: document.getElementById('secBgMotion')?.value || 'none',
   };
+}
+
+function _isBgPanelDirty(fieldsEl) {
+  const init = fieldsEl?._bgInit;
+  if (!init) return false;
+  const cur = _readBgPanelState();
 
   const arrEq = (a, b) => {
     if (!Array.isArray(a) || !Array.isArray(b)) return false;
@@ -6913,6 +7059,8 @@ function _isBgPanelDirty(fieldsEl) {
   if (cur.url !== (init.url || '')) return true;
   if (cur.color !== (init.color || '#ffffff')) return true;
   if (cur.opacity !== (init.opacity ?? 100)) return true;
+  if (cur.fill !== (init.fill || 'solid')) return true;
+  if (cur.fill === 'gradient' && cur.gradient !== init.gradient) return true;
   if (cur.size !== (init.size || 'cover')) return true;
   if (cur.overlay !== (init.overlay ?? 0)) return true;
   if (cur.carouselEnabled !== !!init.carouselEnabled) return true;
@@ -6922,6 +7070,14 @@ function _isBgPanelDirty(fieldsEl) {
   if (cur.motion !== (init.motion || 'none')) return true;
 
   return false;
+}
+
+function _heroLayoutState(fieldsEl) {
+  const ids = ['heroImageEnabled', 'heroTextAlign', 'heroTextVAlign', 'heroLayoutMode', 'heroTextWrapEnabled', 'heroImagePosition'];
+  return JSON.stringify(ids.map(id => {
+    const field = fieldsEl.querySelector(`#${id}`);
+    return field ? (field.type === 'checkbox' ? field.checked : field.value) : null;
+  }));
 }
 
 function _isSectionBoxPanelDirty(fieldsEl) {
@@ -7009,6 +7165,78 @@ function applyImgAnimPreset(fid, level) {
   else sel.value = 'zoom';
 }
 
+function _setBgFillMode(shouldPreview = true) {
+  const fill = document.getElementById('secBgFill')?.value;
+  document.getElementById('secBgGradientFields').style.display = fill === 'gradient' ? 'block' : 'none';
+  document.getElementById('secBgSolidFields').style.display = fill === 'solid' ? 'flex' : 'none';
+  if (shouldPreview) previewBg();
+}
+
+function _selectBgImageFill() {
+  const fill = document.getElementById('secBgFill');
+  if (!fill) return;
+  fill.value = 'image';
+  _setBgFillMode(false);
+}
+
+function _setBgGradientPreset(value) {
+  if (!value) return;
+  const field = document.getElementById('secBgGradient');
+  const current = _parseVisualGradient(field.value);
+  const selected = _parseVisualGradient(value);
+  if (current && selected) {
+    field.value = selected.type === 'linear'
+      ? `linear-gradient(${current.angle}deg, ${current.stops[0].color} ${current.stops[0].position}%, ${current.stops[1].color} ${current.stops[1].position}%)`
+      : `radial-gradient(circle, ${current.stops[0].color} ${current.stops[0].position}%, ${current.stops[1].color} ${current.stops[1].position}%)`;
+  } else {
+    field.value = value;
+  }
+  field.setCustomValidity('');
+  _syncBgGradientControls();
+  previewBg();
+}
+
+function _syncBgGradientControls() {
+  const field = document.getElementById('secBgGradient');
+  const visualFields = document.getElementById('secBgGradientVisual');
+  if (!field || !visualFields) return;
+  const visual = _parseVisualGradient(field.value);
+  const preview = document.getElementById('secBgGradientPreview');
+  preview.style.backgroundImage = CSS.supports('background-image', field.value) ? field.value : '';
+  visualFields.disabled = !visual;
+  document.getElementById('secBgGradientCustomNotice').style.display = visual ? 'none' : 'block';
+  const preset = document.getElementById('secBgGradientPreset');
+  preset.value = visual ? (visual.type === 'linear' ? 'linear-gradient(135deg, #667eea, #764ba2)' : 'radial-gradient(circle, #667eea, #764ba2)') : '';
+  if (!visual) return;
+  document.getElementById('secBgGradientAngleRow').style.display = visual.type === 'linear' ? '' : 'none';
+  document.getElementById('secBgGradientAngle').value = visual.angle;
+  document.getElementById('secBgGradientAngleRange').value = visual.angle;
+  visual.stops.forEach((stop, index) => {
+    document.getElementById(`secBgGradientColor${index + 1}`).value = stop.color;
+    document.getElementById(`secBgGradientStop${index + 1}`).value = stop.position;
+    document.getElementById(`secBgGradientStopRange${index + 1}`).value = stop.position;
+  });
+}
+
+function _applyBgGradientControls() {
+  const field = document.getElementById('secBgGradient');
+  const visual = _parseVisualGradient(field?.value);
+  if (!visual) return;
+  const angleField = document.getElementById('secBgGradientAngle');
+  const angle = angleField.valueAsNumber;
+  const stops = [1, 2].map(index => ({
+    color: document.getElementById(`secBgGradientColor${index}`).value,
+    position: document.getElementById(`secBgGradientStop${index}`).valueAsNumber,
+  }));
+  if ((visual.type === 'linear' && (!Number.isFinite(angle) || angle < 0 || angle > 360)) ||
+      stops.some(stop => !Number.isFinite(stop.position) || stop.position < 0 || stop.position > 100)) return;
+  const positions = stops.map(stop => `${stop.color} ${stop.position}%`).join(', ');
+  field.value = visual.type === 'linear' ? `linear-gradient(${angle}deg, ${positions})` : `radial-gradient(circle, ${positions})`;
+  field.setCustomValidity('');
+  _syncBgGradientControls();
+  _previewBgDebounced();
+}
+
 function previewBg() {
   if (activeSectionIndex === null) return;
   const { el } = stagingSections[activeSectionIndex];
@@ -7028,14 +7256,17 @@ function _bgTarget(el) {
   // If the section itself has a transparent/default background but a direct child
   // has a solid background (e.g. .about-strip), apply to that child instead.
   const doc = el.ownerDocument;
-  const elBg = doc.defaultView.getComputedStyle(el).backgroundColor;
+  if (el.dataset.wbBg) return el;
+  const elStyle = doc.defaultView.getComputedStyle(el);
+  const elBg = elStyle.backgroundColor;
   const isTransparent = !elBg || elBg === 'rgba(0, 0, 0, 0)' || elBg === 'transparent';
-  if (isTransparent) {
+  if (isTransparent && elStyle.backgroundImage === 'none') {
     // Check direct children — skip injected overlay badges
     for (const child of el.children) {
       if (child.classList.contains('__wb_badge') || child.classList.contains('__wb_badge_anchor') || child.classList.contains('__wb_bg_carousel')) continue;
-      const childBg = doc.defaultView.getComputedStyle(child).backgroundColor;
-      if (childBg && childBg !== 'rgba(0, 0, 0, 0)' && childBg !== 'transparent') {
+      const childStyle = doc.defaultView.getComputedStyle(child);
+      const childBg = childStyle.backgroundColor;
+      if (child.dataset.wbBg || childStyle.backgroundImage !== 'none' || (childBg && childBg !== 'rgba(0, 0, 0, 0)' && childBg !== 'transparent')) {
         return child;
       }
     }
@@ -7364,7 +7595,8 @@ function _injectBgCarouselEngine(doc) {
 
 function _applyBgToEl(el) {
   const doc    = el.ownerDocument;
-  const target = _bgTarget(el);
+  const fields = document.getElementById('secEditorFields');
+  const target = fields?._sectionEl === el && fields._bgTarget ? fields._bgTarget : _bgTarget(el);
   const wbId   = _ensureWbId(target);
 
   const urls    = _parseBgUrls();
@@ -7375,19 +7607,31 @@ function _applyBgToEl(el) {
   const opacity = (document.getElementById('secBgOpacity')?.value ?? 100) / 100;
   const size    = document.getElementById('secBgSize')?.value || 'cover';
   const overlay = (document.getElementById('secBgOverlay')?.value ?? 0) / 100;
-  const carouselEnabled = !!document.getElementById('secBgCarouselEnabled')?.checked && finalUrls.length > 1;
+  const fill = document.getElementById('secBgFill')?.value || (url ? 'image' : 'solid');
+  const carouselEnabled = fill === 'image' && !!document.getElementById('secBgCarouselEnabled')?.checked && finalUrls.length > 1;
   const intervalSec = Math.max(2, parseInt(document.getElementById('secBgInterval')?.value || '5', 10) || 5);
   const style = document.getElementById('secBgStyle')?.value || 'slide-left';
   const speedMs = Math.max(250, parseInt(document.getElementById('secBgSpeed')?.value || '900', 10) || 900);
   const bgMotion = document.getElementById('secBgMotion')?.value || 'none';
+  const gradientField = document.getElementById('secBgGradient');
+  const gradient = gradientField?.value.trim() || '';
+  const useGradient = fill === 'gradient';
+  if (fill === 'image' && !url) return;
+  if (useGradient && (!/(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(gradient) || !doc.defaultView.CSS.supports('background-image', gradient))) {
+    gradientField?.setCustomValidity('Enter a valid CSS gradient.');
+    return;
+  }
+  gradientField?.setCustomValidity('');
 
   const r = parseInt(color.slice(1,3),16), g = parseInt(color.slice(3,5),16), b = parseInt(color.slice(5,7),16);
   const rgba = `rgba(${r},${g},${b},${opacity})`;
 
   let css = '';
-  if (url) {
+  if (fill === 'image' && url) {
     const overlayPart = overlay > 0 ? `linear-gradient(rgba(0,0,0,${overlay}),rgba(0,0,0,${overlay})),` : '';
     css = `[data-wb-bg="${wbId}"]{background-image:${overlayPart}url("${url}") !important;background-size:${size} !important;background-position:center !important;background-repeat:no-repeat !important;background-color:transparent !important;}`;
+  } else if (useGradient) {
+    css = `[data-wb-bg="${wbId}"]{background-image:${gradient} !important;background-color:${rgba} !important;}`;
   } else {
     css = `[data-wb-bg="${wbId}"]{background-image:none !important;background-color:${rgba} !important;}`;
   }
@@ -7494,6 +7738,7 @@ async function uploadBgImage(inputEl) {
     const first = _parseBgUrls()[0] || '';
     const inp = document.getElementById('secBgUrl');
     if (inp) inp.value = first;
+    _selectBgImageFill();
     _syncBgStrip();
   };
 
@@ -7557,6 +7802,10 @@ function removeBgImageAt(idx) {
   ta.value = urls.join('\n');
   const inp = document.getElementById('secBgUrl');
   if (inp) inp.value = urls[0] || '';
+  if (!urls.length && document.getElementById('secBgFill')?.value === 'image') {
+    document.getElementById('secBgFill').value = 'solid';
+    _setBgFillMode(false);
+  }
   _syncBgStrip();
   _refreshBgNameList();
   _previewBgDebounced();
@@ -7578,6 +7827,7 @@ function addBgImageUrl() {
   const first = _parseBgUrls()[0] || '';
   const singleInp = document.getElementById('secBgUrl');
   if (singleInp) singleInp.value = first;
+  _selectBgImageFill();
   inp.value = '';
   _refreshBgNameList();
   _previewBgDebounced();
@@ -7588,7 +7838,8 @@ function clearBg() {
   if (activeSectionIndex === null) return;
   const { el } = stagingSections[activeSectionIndex];
   const doc    = el.ownerDocument;
-  const target = _bgTarget(el);
+  const fields = document.getElementById('secEditorFields');
+  const target = fields?._sectionEl === el && fields._bgTarget ? fields._bgTarget : _bgTarget(el);
   const wbId   = target.dataset.wbBg;
   if (wbId) {
     const styleEl = doc.getElementById('__wb_bg_overrides');
@@ -7614,6 +7865,12 @@ function clearBg() {
   if (thumb && thumb.tagName === 'IMG') thumb.src = '';
   const c = document.getElementById('secBgColor');
   if (c) c.value = '#ffffff';
+  const fill = document.getElementById('secBgFill');
+  if (fill) fill.value = 'solid';
+  const gradientFields = document.getElementById('secBgGradientFields');
+  if (gradientFields) gradientFields.style.display = 'none';
+  const solidFields = document.getElementById('secBgSolidFields');
+  if (solidFields) solidFields.style.display = 'flex';
   const cb = document.getElementById('secBgCarouselEnabled');
   if (cb) cb.checked = false;
   const styleSel = document.getElementById('secBgStyle');
@@ -10772,6 +11029,35 @@ function applySecEdits() {
   const frame = document.getElementById('stagingIframe');
   const doc = frame.contentDocument;
   if (!doc || activeSectionIndex === null) return;
+  const gradientField = document.getElementById('secBgGradient');
+  if (document.getElementById('secBgFill')?.value === 'gradient' && gradientField) {
+    const visualFields = document.getElementById('secBgGradientVisual');
+    if (visualFields && !visualFields.disabled) {
+      const gradientType = _parseVisualGradient(gradientField.value)?.type;
+      const ids = ['secBgGradientStop1', 'secBgGradientStop2'];
+      if (gradientType === 'linear') ids.unshift('secBgGradientAngle');
+      for (const id of ids) {
+        const control = document.getElementById(id);
+        if (control && (!control.value || !control.checkValidity())) {
+          if (!control.value) control.setCustomValidity('Enter a value.');
+          control.reportValidity();
+          control.setCustomValidity('');
+          toast('Enter a valid gradient direction and positions before applying changes', false);
+          return false;
+        }
+      }
+    }
+    const gradient = gradientField.value.trim();
+    if (!/(?:repeating-)?(?:linear|radial|conic)-gradient\(/i.test(gradient) || !doc.defaultView.CSS.supports('background-image', gradient)) {
+      gradientField.setCustomValidity('Enter a valid CSS gradient.');
+      const advanced = document.getElementById('secBgGradientAdvanced');
+      if (advanced) advanced.open = true;
+      gradientField.reportValidity();
+      toast('Enter a valid CSS gradient before applying changes', false);
+      return false;
+    }
+    gradientField.setCustomValidity('');
+  }
   _historyPush();
 
   const { el } = stagingSections[activeSectionIndex];
@@ -11456,7 +11742,7 @@ function applySecEdits() {
 
   // Hero/Intro layout controls
   const heroMeta = fieldsEl._heroMeta;
-  if (heroMeta) {
+  if (heroMeta && fieldsEl._heroLayoutInit !== _heroLayoutState(fieldsEl)) {
     const textTarget = heroMeta.textTarget || heroMeta.sectionEl || el;
     const layoutTarget = heroMeta.sectionEl || textTarget;
     const imageTarget = heroMeta.imageTarget;
@@ -11544,6 +11830,7 @@ function applySecEdits() {
       textTarget.dataset.wbValign = v;
       textTarget.dataset.wbLayoutMode = layoutMode;
     }
+    fieldsEl._heroLayoutInit = _heroLayoutState(fieldsEl);
   }
 
   // Section box controls
@@ -11726,6 +12013,18 @@ function _injectResponsiveEnhancements(doc) {
     .hamburger { display: none !important; background: none; border: none;
       font-size: 1.6rem; cursor: pointer; color: #fff; padding: 4px 8px; z-index: 1001; position: relative;
       min-width: 44px !important; min-height: 44px !important; }
+    @media (max-width: 991px) {
+      header:has(.hamburger[aria-controls="navbar"]) .navbar-container { display:flex; align-items:center; justify-content:space-between; position:relative; }
+      header .hamburger[aria-controls="navbar"] { display:flex !important; flex-direction:column; align-items:center; justify-content:center; gap:5px; width:44px; height:44px; padding:8px; color:#fff; }
+      header .hamburger[aria-controls="navbar"] span { display:block; width:22px; height:2px; margin:0; background:currentColor; }
+      header:has(.hamburger[aria-controls="navbar"]) #navbar { display:none; }
+      header:has(.hamburger[aria-controls="navbar"]) #navbar.open { display:block !important; position:absolute !important; top:100%; left:auto; right:0; width:min(320px, calc(100vw - 24px)); max-height:50vh; overflow-y:auto; box-sizing:border-box; padding:8px !important; background:#292a2d; border:1px solid rgba(255,255,255,.12); border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.3); z-index:1000; }
+      header:has(.hamburger[aria-controls="navbar"]) #navbar.open ul { display:flex !important; flex-direction:column; align-items:stretch; gap:0; margin:0; padding:0; list-style:none; }
+      header:has(.hamburger[aria-controls="navbar"]) #navbar.open a { display:block; padding:10px 12px; color:#fff; border-radius:4px; }
+      header:has(.hamburger[aria-controls="navbar"]) #navbar.open a:hover, header:has(.hamburger[aria-controls="navbar"]) #navbar.open a:focus-visible { background:rgba(255,255,255,.1); }
+    }
+    [data-wb-preview-menu-open] a { display:block; padding:10px 12px; color:#fff !important; border-radius:4px; }
+    [data-wb-preview-menu-open] a:hover, [data-wb-preview-menu-open] a:focus-visible { background:rgba(255,255,255,.1); }
 
     /* ── Fluid media ── */
     img, video, iframe, embed, object { max-width: 100% !important; height: auto !important; }
@@ -11919,7 +12218,8 @@ function _injectResponsiveEnhancements(doc) {
     /* ── Mobile (≤ 640px) ── */
     @media (max-width: 640px) {
       nav { position: relative !important; }
-      .nav-links { display: none !important; }
+      .nav-links:not(.open) { display: none !important; }
+      .nav-links.open, nav.open .nav-links { display: flex !important; }
       .hamburger { display: block !important; }
       .section { padding: 48px 16px !important; }
       .hero { padding: 60px 16px !important; min-height: 60vh !important; }
@@ -11972,30 +12272,46 @@ function _injectResponsiveEnhancements(doc) {
     // ── open/close helpers ──────────────────────────────────────────────
     const openMenu = () => {
       navLinks._wbOpen = true;
+      navLinks.setAttribute('data-wb-preview-menu-open', '');
       navLinks.style.setProperty('display',        'flex',               'important');
       navLinks.style.setProperty('flex-direction', 'column',             'important');
       navLinks.style.setProperty('position',       'absolute',           'important');
-      navLinks.style.setProperty('top',            '72px',               'important');
-      navLinks.style.setProperty('left',           '0',                  'important');
+      navLinks.style.setProperty('top',            '100%',               'important');
+      navLinks.style.setProperty('left',           'auto',               'important');
       navLinks.style.setProperty('right',          '0',                  'important');
-      navLinks.style.setProperty('background',     'rgba(20,20,34,.97)', 'important');
-      navLinks.style.setProperty('padding',        '20px 16px',          'important');
+      navLinks.style.setProperty('width',          'min(320px, calc(100vw - 24px))', 'important');
+      navLinks.style.setProperty('max-height',     '50vh',               'important');
+      navLinks.style.setProperty('overflow-y',     'auto',               'important');
+      navLinks.style.setProperty('box-sizing',     'border-box',         'important');
+      navLinks.style.setProperty('background',     '#292a2d',            'important');
+      navLinks.style.setProperty('padding',        '8px',                'important');
+      navLinks.style.setProperty('border',         '1px solid rgba(255,255,255,.12)', 'important');
+      navLinks.style.setProperty('border-radius',  '8px',                'important');
       navLinks.style.setProperty('z-index',        '1000',               'important');
-      navLinks.style.setProperty('box-shadow',     '0 8px 24px rgba(0,0,0,.5)', 'important');
+      navLinks.style.setProperty('box-shadow',     '0 8px 24px rgba(0,0,0,.3)', 'important');
+      hamburger.setAttribute('aria-expanded', 'true');
       hamburger.textContent = '✕';
     };
     const closeMenu = () => {
       navLinks._wbOpen = false;
+      navLinks.removeAttribute('data-wb-preview-menu-open');
       navLinks.style.removeProperty('display');
       navLinks.style.removeProperty('flex-direction');
       navLinks.style.removeProperty('position');
       navLinks.style.removeProperty('top');
       navLinks.style.removeProperty('left');
       navLinks.style.removeProperty('right');
+      navLinks.style.removeProperty('width');
+      navLinks.style.removeProperty('max-height');
+      navLinks.style.removeProperty('overflow-y');
+      navLinks.style.removeProperty('box-sizing');
       navLinks.style.removeProperty('background');
       navLinks.style.removeProperty('padding');
+      navLinks.style.removeProperty('border');
+      navLinks.style.removeProperty('border-radius');
       navLinks.style.removeProperty('z-index');
       navLinks.style.removeProperty('box-shadow');
+      hamburger.setAttribute('aria-expanded', 'false');
       hamburger.textContent = '☰';
     };
 
@@ -12004,6 +12320,7 @@ function _injectResponsiveEnhancements(doc) {
       navLinks._wbOpen ? closeMenu() : openMenu();
     };
     hamburger.textContent = '☰';
+    hamburger.setAttribute('aria-expanded', 'false');
 
     // Close when a nav link is clicked (use capture so it fires before navigation)
     navLinks.addEventListener('click', (e) => {
@@ -12236,7 +12553,7 @@ async function saveStaged() {
   if (!frame.contentDocument) { toast('Preview not loaded yet', false); return; }
   // Persist any pending field edits into the live preview before serializing HTML.
   if (activeSectionIndex !== null) {
-    applySecEdits();
+    if (applySecEdits() === false) return;
   }
   const doc = frame.contentDocument;
   // Remove injected overlay badges and highlights

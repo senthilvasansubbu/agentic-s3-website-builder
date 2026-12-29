@@ -49,6 +49,10 @@
     .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
     .table-header { padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); }
     .table-header h3 { font-size: 1rem; }
+    .sites-table-scroll { overflow-x: auto; }
+    .sites-table-scroll table { min-width: 900px; }
+    .sites-table-scroll th, .sites-table-scroll td { padding-left: 12px; padding-right: 12px; }
+    .site-actions { display: flex; flex-wrap: wrap; gap: 4px; min-width: 180px; }
     table { width: 100%; border-collapse: collapse; }
     th { font-size: .75rem; text-transform: uppercase; color: var(--muted); padding: 10px 20px; text-align: left; border-bottom: 1px solid var(--border); background: rgba(255,255,255,.02); }
     td { padding: 12px 20px; font-size: .88rem; border-bottom: 1px solid var(--border); }
@@ -483,9 +487,11 @@
     <p class="subtitle">Manage all your AI-generated websites.</p>
     <div class="table-wrap">
       <div class="table-header"><h3>All Sites</h3><button class="btn btn-primary btn-sm" onclick="showPage('build')">+ New Site</button></div>
+      <div class="sites-table-scroll" tabindex="0" role="region" aria-label="All sites table">
       <table style="table-layout:auto">
         <thead><tr>
           <th>Name</th>
+          <th>Staging Folder</th>
           <th>Domain</th>
           <th>Theme</th>
           <th>Features</th>
@@ -494,8 +500,9 @@
           <th>Last Changed</th>
           <th>Actions</th>
         </tr></thead>
-        <tbody id="allSitesBody"><tr><td colspan="8" style="color:var(--muted);text-align:center;padding:24px">Loading…</td></tr></tbody>
+        <tbody id="allSitesBody"><tr><td colspan="9" style="color:var(--muted);text-align:center;padding:24px">Loading…</td></tr></tbody>
       </table>
+      </div>
     </div>
   </div>
 

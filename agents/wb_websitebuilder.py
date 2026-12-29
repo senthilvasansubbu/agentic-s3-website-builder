@@ -3,8 +3,27 @@ Website builder feature logic module.
 Contains extracted orchestrator helpers from crew_main_legacy.py.
 """
 
+import html
 import re
 from typing import List, Dict
+
+
+def _matching_reference_image(image_tag: str, reference_images: list) -> str | None:
+    from bs4 import BeautifulSoup
+    from urllib.parse import unquote, urlparse
+
+    image = BeautifulSoup(image_tag, "html.parser").find("img")
+    alt = image.get("alt", "") if image else ""
+    generic = {"image", "photo", "picture", "product", "products", "glasses", "eyeglasses", "eyewear", "frame", "frames"}
+    words = {word for word in re.findall(r"[a-z0-9]+", alt.lower()) if len(word) >= 3 and word not in generic}
+    best_url = None
+    best_score = 0
+    for url in reference_images:
+        path_words = set(re.findall(r"[a-z0-9]+", unquote(urlparse(url).path).lower()))
+        score = len(words & path_words)
+        if score > best_score:
+            best_url, best_score = url, score
+    return best_url
 
 # ── Canonical responsive CSS block persisted into every generated page ──────
 _RESPONSIVE_CSS_BLOCK = """
@@ -32,6 +51,16 @@ a:not([data-wb-go]):not([data-wb-dir]),button:not([data-wb-go]):not([data-wb-dir
 input[type=text],input[type=email],input[type=tel],input[type=search],input[type=url],input[type=password],textarea,select{min-height:44px}
 [data-wb-go]{min-height:unset!important;min-width:unset!important;width:9px!important;height:9px!important;padding:0!important;border-radius:999px!important}
 [data-wb-dir]{min-height:unset!important;min-width:unset!important;width:32px!important;height:32px!important}
+
+@media(max-width:991px){
+    header:has(.hamburger[aria-controls="navbar"]) .navbar-container{display:flex;align-items:center;justify-content:space-between;position:relative}
+    header .hamburger[aria-controls="navbar"]{display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:44px;height:44px;padding:8px;color:#fff}
+    header .hamburger[aria-controls="navbar"] span{display:block;width:22px;height:2px;margin:0;background:currentColor}
+    header:has(.hamburger[aria-controls="navbar"]) #navbar{display:none}
+    header:has(.hamburger[aria-controls="navbar"]) #navbar.open{display:block!important;position:absolute!important;top:100%;left:0;right:0;width:100%;max-height:calc(100vh - 80px);overflow-y:auto;background:var(--primary,#1f2937);z-index:1000}
+    header:has(.hamburger[aria-controls="navbar"]) #navbar.open ul{display:flex!important;flex-direction:column;align-items:stretch;gap:0;margin:0;padding:0;list-style:none}
+    header:has(.hamburger[aria-controls="navbar"]) #navbar.open a{display:block;padding:10px 12px;color:#fff}
+}
 
 /* ── wb: tablet (<=900px) ── */
 @media(max-width:900px){
@@ -387,7 +416,7 @@ function appendChatMsg(text, role, id = '') {
     # --- Brand and content normalization ---
     if name:
         brand_containers = re.findall(
-            r'(<(?:a|span|div|p|h[1-6])[^>]*(?:logo|brand|site-?name|navbar-?brand|footer-?brand|company)[^>]*>)(.*?)(</(?:a|span|div|p|h[1-6])>)',
+            r'(<(?:a|span|div|p|h[1-6])[^>]*\b(?:class|id)=["\'](?:[^"\']*\s)?(?:logo|nav-logo|navbar-logo|brand|navbar-brand|footer-brand|site-name|company-name)(?:\s[^"\']*)?["\'][^>]*>)(.*?)(</(?:a|span|div|p|h[1-6])>)',
             fixed, re.I | re.S,
         )
         brand_candidates: List[str] = []
@@ -402,7 +431,7 @@ function appendChatMsg(text, role, id = '') {
             r"<title>(.*?)</title>",
             r"<h1[^>]*>(.*?)</h1>",
             r'class=["\'][^"\']*logo[^"\']*["\'][^>]*>(.*?)</',
-            r'class=["\'][^"\']*brand[^"\']*["\'][^>]*>(.*?)</',
+            r'class=["\'](?:[^"\']*\s)?(?:brand|navbar-brand|footer-brand)(?:\s[^"\']*)?["\'][^>]*>(.*?)</',
         ]:
             match = re.search(pat, fixed, re.I | re.S)
             if not match:
@@ -479,12 +508,20 @@ function appendChatMsg(text, role, id = '') {
 
     if location:
         location_clean = re.sub(r"\s+", " ", location).strip(" ,;")
-        map_query = location_clean.replace(" ", "+")
+        from urllib.parse import quote_plus
+        map_query = quote_plus(location_clean)
         fixed = re.sub(
-            r'(<iframe[^>]*src=["\'])https?://www\.google\.com/maps\?q=[^"\']*(&output=embed)?(["\'][^>]*>)',
-            rf'\1https://www.google.com/maps?q={map_query}&output=embed\3',
+            r'(<iframe[^>]*src=["\'])https?://(?:www\.)?google\.com/maps[^"\']*(["\'][^>]*>)',
+            lambda match: f'{match.group(1)}https://www.google.com/maps?q={map_query}&output=embed{match.group(2)}',
             fixed,
             flags=re.I,
+        )
+        fixed = re.sub(
+            r'(<address\b[^>]*>).*?(</address>)',
+            lambda match: f'{match.group(1)}{html.escape(location_clean)}{match.group(2)}',
+            fixed,
+            count=1,
+            flags=re.I | re.S,
         )
         fixed = re.sub(
             r'(<(?:p|div)[^>]*class=["\'][^"\']*(?:address|location)[^"\']*["\'][^>]*>)(.*?)(</(?:p|div)>)',
@@ -988,6 +1025,9 @@ Forbidden behavior:
 - Do NOT switch to a different industry, audience, or business type.
 - Do NOT replace exact services/categories with generic unrelated alternatives.
 - Do NOT let reference-site branding, cities, contacts, or offers leak into the final output.
+- Do NOT invent testimonials, customer names, opening hours, certifications, company history, or other business facts. Omit details that were not supplied.
+- Image subjects and alt text must match their surrounding content. Do not present reference images as unrelated products.
+- Use a logo image only when an explicit Business Logo URL was provided; otherwise show the business name as text.
 =========================================
 """
     classification_note = (
@@ -999,7 +1039,10 @@ Forbidden behavior:
         f"OUTPUT TARGET: {output_target.upper()}\n\n"
     )
     design_task = Task(
-        description=classification_note + fact_lock_block + """Based on the user's requirements, produce a STRUCTURED CONTENT PLAN for the website.
+        description=classification_note + fact_lock_block + """Build specification:
+        {user_requirements}
+
+        Based on the user's requirements, produce a STRUCTURED CONTENT PLAN for the website.
 
         First, silently extract the locked business facts from the WEBSITE BUILD SPECIFICATION and keep them consistent through the entire plan.
         If any reference content conflicts with those locked facts, ignore the conflicting reference content.
@@ -1016,14 +1059,14 @@ Forbidden behavior:
            - Body copy (2–4 sentences)
            - Content items (cards/list entries) with: title, description (2 sentences),
              Unsplash image keyword
-        5. CONTACT DETAILS: Full address, phone, email, opening hours
+        5. CONTACT DETAILS: Supplied address, phone, email, and opening hours only
                 6. BOOKING/ORDER FORM (CONDITIONAL):
                      - ONLY include this section if the WEBSITE BUILD SPECIFICATION contains
                          an explicit "Order/Booking Reference Prefix".
                      - If enabled, provide form fields with types/placeholders and describe
                          booking reference prefix usage (e.g. BK-, ORD-, RES-).
                      - If disabled, omit booking/order form content entirely.
-        7. TESTIMONIALS: 3 reviews — each with star rating, customer name, city, review text
+        7. TESTIMONIALS: Include only genuine reviews supplied in the specification; otherwise omit this section.
         8. FOOTER: Column headings, quick links, social platforms, newsletter sign-up copy
         9. SEO: Page title tag, meta description
 
@@ -1036,7 +1079,10 @@ Forbidden behavior:
         ),
     )
     theme_task = Task(
-        description=f"""{classification_note}{fact_lock_block}You will receive a structured CONTENT PLAN from the previous task.
+        description=f"""{classification_note}{fact_lock_block}Build specification:
+        {{user_requirements}}
+
+        You will receive a structured CONTENT PLAN from the previous task.
 
         Before writing HTML, preserve the locked facts exactly as provided in the WEBSITE BUILD SPECIFICATION.
         The final HTML must match the requested business identity and domain even if the CONTENT PLAN or any reference material drifted.
@@ -1051,14 +1097,18 @@ Forbidden behavior:
         2. Hero: full-width gradient background (use gradient from THEME_SPEC), H1, tagline, two CTAs
         3. Services/Categories: card grid — each card has Unsplash image, heading, description, button
         4. About / Brand Story section
-        5. Testimonials: 3 cards with ★★★★★, customer name + city, review text
-        6. Contact & Location: address, phone, email, opening hours, Google Maps embed iframe
+        5. Testimonials: only if genuine reviews were supplied
+        6. Contact & Location: supplied address, phone, email, opening hours, and matching map only
           7. Booking/Order form (CONDITIONAL):
               Include this section ONLY if an explicit "Order/Booking Reference Prefix"
               exists in the WEBSITE BUILD SPECIFICATION. If absent, omit booking/order
               sections, booking/order nav links, and booking/order CTAs.
         8. Footer: address, social icons, newsletter input, auto copyright year
-        9. Mobile responsive with hamburger menu, smooth scroll, IntersectionObserver scroll-reveal
+          9. Mobile responsive with hamburger menu, smooth scroll, IntersectionObserver scroll-reveal.
+              Use a button with class "hamburger", aria-controls="navbar", aria-expanded="false",
+              and three visible span bars. Put navigation links inside nav id="navbar".
+              Toggle the "open" class on that nav and keep aria-expanded in sync; close the menu
+              when a navigation link is selected or Escape is pressed.
 
         CSS rules:
         - Declare :root variables matching THEME_SPEC tokens
@@ -1221,57 +1271,41 @@ def build_website(
     js_matches = list(re.finditer(r'<script[^>]*>(.*?)</script>', html_code, re.DOTALL | re.IGNORECASE))
     logger.info(f"Found {len(js_matches)} <script> blocks in HTML.")
     for i, m in enumerate(js_matches):
+        if re.search(r'<script[^>]*\bsrc\s*=', m.group(0), re.I):
+            continue
         js_content = m.group(1).strip()
-        if js_content:
-            fname = f"main{i+1}.js" if i > 0 else "main.js"
-            design_spec['js'][fname] = js_content
-            logger.info(f"Extracted JS: {fname} ({len(js_content)} bytes)")
+        if not js_content:
+            continue
+        fname = f"main{i+1}.js" if i > 0 else "main.js"
+        design_spec['js'][fname] = js_content
+        logger.info(f"Extracted JS: {fname} ({len(js_content)} bytes)")
         html_code = html_code.replace(m.group(0), f'<script src="assets/js/{fname}"></script>')
-    image_matches = list(re.finditer(r'<img[^>]+src=["\']([^"\'>]+)["\']', html_code, re.IGNORECASE))
+    image_matches = list(re.finditer(r'<img\b[^>]*\bsrc=["\']([^"\'>]+)["\'][^>]*>', html_code, re.IGNORECASE))
     logger.info(f"Found {len(image_matches)} <img> tags in HTML.")
     _ref_imgs = list(reference_images) if reference_images else []
-    _ref_img_idx = 0
-    _medical_mode = bool(re.search(
-      r"\\b(medical|medicinal|diagnostic|diagnostics|pharma|pharmaceutical|laboratory|lab\\s*equipment|reagent|reseller|distributor)\\b",
-      user_requirements or "",
-      re.I,
-    ))
-    _medical_seeds = [
-      "medical-equipment",
-      "laboratory-devices",
-      "diagnostic-kits",
-      "hospital-instruments",
-      "clinical-lab",
-    ]
-    _medical_seed_idx = 0
-    def _next_ref_image() -> str | None:
-        nonlocal _ref_img_idx
-        if not _ref_imgs:
-            return None
-        img = _ref_imgs[_ref_img_idx % len(_ref_imgs)]
-        _ref_img_idx += 1
-        return img
     url_to_fname = {}
     for m in image_matches:
         img_url = m.group(1)
         original_url = img_url
+        if re.search(r'\balt=["\'][^"\']*\blogo\b', m.group(0), re.I) and not extract_expected_spec(user_requirements).get("logo_url"):
+            html_code = html_code.replace(m.group(0), html.escape(project_name), 1)
+            continue
         logger.info(f"Processing image URL: {img_url}")
         if img_url.startswith('http://') or img_url.startswith('https://'):
             if img_url in url_to_fname:
                 html_code = html_code.replace(img_url, f"assets/images/{url_to_fname[img_url]}")
                 continue
             _is_placeholder = "picsum.photos" in img_url or "unsplash.com" in img_url or "placeholder" in img_url
-            if _is_placeholder and _ref_imgs:
-                real_url = _next_ref_image()
+            if _is_placeholder:
+                real_url = _matching_reference_image(m.group(0), _ref_imgs)
+                if not real_url:
+                    html_code = html_code.replace(m.group(0), "", 1)
+                    continue
                 logger.info(f"Replacing placeholder {img_url} with reference image {real_url}")
                 img_url = real_url
                 if img_url in url_to_fname:
                     html_code = html_code.replace(original_url, f"assets/images/{url_to_fname[img_url]}")
                     continue
-            elif _is_placeholder and _medical_mode and "picsum.photos/seed/" in img_url:
-                seed = _medical_seeds[_medical_seed_idx % len(_medical_seeds)]
-                _medical_seed_idx += 1
-                img_url = re.sub(r"/seed/[^/]+/", f"/seed/{seed}/", img_url, count=1)
             parsed = urlparse(img_url)
             base = os.path.basename(parsed.path).strip()
             ext = os.path.splitext(base)[1].lower() if base else ""

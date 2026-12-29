@@ -17,7 +17,7 @@ import hashlib
 import io
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks, Query, File, Form, UploadFile
 from fastapi.responses import StreamingResponse
@@ -32,7 +32,7 @@ from api.routes.auth import get_current_user, has_global_website_access, require
 from database.snowflake_client import db
 from agents.crew import build_website
 from agents.requirements_analyst import build_prompt, BuildRequest as AnalystRequest
-from tools.theme_builder import THEMES, render_page
+from tools.theme_builder import THEMES, apply_theme_to_css, render_page
 from tools.web_search import search_for_website_content
 from tools.social_media_search import social_context_for_topic
 from tools.website_scraper import scrape_website, prompt_context_from_scraped_data
@@ -991,25 +991,21 @@ def _generate_build_narrative(
 
     html = _read_index_html(local_path)
     html_low = html.lower()
-    section_count = len(re.findall(r"<section\\b", html_low))
+    soup = BeautifulSoup(html, "html.parser")
+    section_count = len(soup.find_all("section"))
     local_img_count = len(re.findall(r"<img[^>]+src=[\"']assets/images/", html, re.I))
     remote_img_count = len(re.findall(r"<img[^>]+src=[\"']https?://", html, re.I))
 
-    medical_intent = bool(re.search(
-        r"\\b(medical|medicinal|diagnostic|diagnostics|pharma|pharmaceutical|laboratory|lab\\s*equipment|reagent|reseller|distributor)\\b",
-        req,
-        re.I,
-    ))
-
-    off_domain_markers = {
-        "cloud solutions": html_low.count("cloud solutions"),
-        "cybersecurity": html_low.count("cybersecurity"),
-        "managed it services": html_low.count("managed it services"),
-        "it strategy": html_low.count("it strategy"),
-        "enterprise solutions": html_low.count("enterprise solutions"),
-        "proconnect": html_low.count("proconnect"),
-    }
-    off_domain_hits = sum(off_domain_markers.values())
+    for element in soup(["script", "style", "noscript", "head"]):
+        element.decompose()
+    visible_text = soup.get_text(" ", strip=True).lower()
+    niche = input_snapshot.get("niche") or ""
+    niche_terms = [
+        term for term in re.findall(r"[a-z0-9]+", niche.lower())
+        if len(term) >= 4 and term not in {"and", "with", "business", "services", "products", "company"}
+    ]
+    matched_terms = [term for term in niche_terms if term in visible_text or term.rstrip("es") in visible_text]
+    niche_mismatch = bool(niche_terms and not matched_terms)
 
     site_name = (input_snapshot.get("site_name") or "").strip()
     placeholder_markers = {
@@ -1037,6 +1033,12 @@ def _generate_build_narrative(
             "Low extracted structure/images reduces domain anchoring for the model."
         ),
     })
+    failed_reference_urls = source_context.get("failed_reference_urls") or []
+    checks.append({
+        "name": "Reference Fetch Coverage",
+        "status": "warning" if failed_reference_urls else "pass",
+        "details": f"Failed to fetch {len(failed_reference_urls)} of {len(reference_urls)} reference URLs.",
+    })
     checks.append({
         "name": "Web Research Coverage",
         "status": "warning" if (web_search_requested and web_search_empty) else "pass",
@@ -1048,9 +1050,12 @@ def _generate_build_narrative(
     })
     checks.append({
         "name": "Domain Relevance in Output",
-        "status": "warning" if (medical_intent and off_domain_hits > 0) else "pass",
+        "status": "warning" if (niche_mismatch or not niche_terms) else "pass",
+        "blocking": niche_mismatch,
         "details": (
-            f"medical_intent={medical_intent}, off_domain_hits={off_domain_hits}, markers={off_domain_markers}"
+            f"niche_terms={niche_terms}, matched_terms={matched_terms}. "
+            "Keyword coverage is a limited check, not a guarantee of relevance."
+            if niche_terms else "No usable niche was supplied; domain relevance could not be checked."
         ),
     })
     checks.append({
@@ -1900,6 +1905,9 @@ async def build_website_pages(
             narrative = _generate_build_narrative(wid, snapshot_obj, source_obj, local_path)
             source_obj["build_narrative"] = narrative
             _log_build_narrative(wid, narrative)
+            if any(check.get("blocking") for check in narrative["checks"]):
+                next_status = "error"
+                fallback_error = "Generated content does not match the supplied business niche; review the staging output and rebuild."
 
             db.execute(
                 "UPDATE websites SET build_status = %s, "
@@ -2599,6 +2607,56 @@ async def deploy_website(website_id: str, request: Request,
     return {"url": live_url, "target": "local"}
 
 
+def _prepare_staged_theme(site: dict, website_id: str, theme_key: str) -> list:
+    local_path = site.get("local_path") or ""
+    if not local_path:
+        return []
+    root = Path(local_path).resolve()
+    if not _is_path_within(_output_staging_root(), root) or root == _output_staging_root():
+        raise HTTPException(status_code=400, detail="Invalid staging directory")
+    manifest = _read_staged_manifest(str(root))
+    entry = Path(_staged_entry_file(str(root), manifest.get("entry_html") or "index.html")).resolve()
+    if not _is_path_within(root, entry) or not entry.is_file():
+        raise HTTPException(status_code=409, detail="Staged page was not found")
+    original_html = entry.read_text(encoding="utf-8")
+    soup = BeautifulSoup(original_html, "html.parser")
+    changes = []
+    seen = set()
+    for link in soup.find_all("link", href=True):
+        if "stylesheet" not in [value.lower() for value in (link.get("rel") or [])]:
+            continue
+        href = urlparse(link["href"])
+        if href.scheme or href.netloc or href.path.startswith("/"):
+            continue
+        path = (entry.parent / unquote(href.path)).resolve()
+        if not _is_path_within(root, path) or path in seen or not path.is_file() or path.suffix.lower() != ".css":
+            continue
+        seen.add(path)
+        original_css = path.read_text(encoding="utf-8")
+        updated_css = apply_theme_to_css(original_css, theme_key)
+        if updated_css is not None:
+            changes.append((path, original_css, updated_css))
+    if not changes:
+        raise HTTPException(status_code=409, detail="No supported theme-token stylesheet found in staging")
+
+    marker = 'id="wb-theme-updates"'
+    if marker not in original_html:
+        if not re.search(r"</head\s*>", original_html, re.I):
+            raise HTTPException(status_code=409, detail="Staged page has no head element for live theme updates")
+        channel = json.dumps("wb-theme-" + website_id)
+        script = (
+            f'<script {marker}>'
+            f'if("BroadcastChannel" in window){{const channel=new BroadcastChannel({channel});'
+            'channel.onmessage=()=>{document.querySelectorAll(\'link[rel~="stylesheet"]\').forEach(link=>{'
+            'const url=new URL(link.href,document.baseURI);if(url.origin===location.origin){'
+            'url.searchParams.set("wb_theme",Date.now());link.href=url.href;}});};}'
+            '</script>\n'
+        )
+        updated_html = re.sub(r"</head\s*>", lambda match: script + match.group(0), original_html, count=1, flags=re.I)
+        changes.append((entry, original_html, updated_html))
+    return changes
+
+
 @router.patch("/{website_id}")
 async def update_website(website_id: str, body: UpdateWebsiteRequest,
                          current_user: dict = Depends(require_client_or_above)):
@@ -2610,14 +2668,14 @@ async def update_website(website_id: str, body: UpdateWebsiteRequest,
         u = db.fetchone("SELECT client_website_id FROM users WHERE user_id = ?", (user_id,))
         if not u or u.get("client_website_id") != website_id:
             raise HTTPException(status_code=403, detail="Clients can only edit their own website")
-        site = db.fetchone("SELECT website_id FROM websites WHERE website_id = ?", (website_id,))
+        site = db.fetchone("SELECT website_id, local_path FROM websites WHERE website_id = ?", (website_id,))
     elif has_global_website_access(current_user):
         # Superusers can edit any website
-        site = db.fetchone("SELECT website_id FROM websites WHERE website_id = ?", (website_id,))
+        site = db.fetchone("SELECT website_id, local_path FROM websites WHERE website_id = ?", (website_id,))
     else:
         # Regular app_users can only edit their own websites
         site = db.fetchone(
-            "SELECT website_id FROM websites WHERE website_id = %s AND user_id = %s",
+            "SELECT website_id, local_path FROM websites WHERE website_id = %s AND user_id = %s",
             (website_id, user_id),
         )
     if not site:
@@ -2626,6 +2684,12 @@ async def update_website(website_id: str, body: UpdateWebsiteRequest,
     updates = {k: v for k, v in body.dict().items() if v is not None}
     if not updates:
         return {"message": "Nothing to update"}
+
+    theme_changes = []
+    if "theme" in updates:
+        if updates["theme"] not in THEMES:
+            raise HTTPException(status_code=400, detail="Unknown theme")
+        theme_changes = _prepare_staged_theme(site, website_id, updates["theme"])
 
     if "image_storage_config" in updates and not isinstance(updates["image_storage_config"], str):
         updates["image_storage_config"] = json.dumps(updates["image_storage_config"] or {})
@@ -2641,11 +2705,20 @@ async def update_website(website_id: str, body: UpdateWebsiteRequest,
 
     set_clause = ", ".join(f"{k} = %s" for k in updates)
     values = tuple(updates.values()) + (website_id,)
-    db.execute(
-        f"UPDATE websites SET {set_clause}, updated_at = CURRENT_TIMESTAMP() WHERE website_id = %s",
-        values,
-    )
-    return {"message": "Website updated"}
+    written = []
+    try:
+        for path, original, updated in theme_changes:
+            written.append((path, original))
+            path.write_text(updated, encoding="utf-8")
+        db.execute(
+            f"UPDATE websites SET {set_clause}, updated_at = CURRENT_TIMESTAMP() WHERE website_id = %s",
+            values,
+        )
+    except Exception:
+        for path, original in written:
+            path.write_text(original, encoding="utf-8")
+        raise
+    return {"message": "Website updated", "theme_applied": bool(theme_changes)}
 
 
 @router.delete("/{website_id}")
@@ -2752,6 +2825,24 @@ async def list_my_websites(
             f"SELECT {WEBSITE_LIST_COLUMNS} FROM websites ORDER BY created_at DESC LIMIT ? OFFSET ?",
             (limit, offset),
         ) or []
+        staging_root = _output_staging_root()
+        registered_paths = {
+            Path(row["local_path"]).resolve()
+            for row in (db.fetchall("SELECT local_path FROM websites WHERE local_path IS NOT NULL") or [])
+            if row.get("local_path")
+        }
+        staging_builds = []
+        if staging_root.is_dir():
+            for folder in sorted(staging_root.iterdir(), key=lambda path: path.name.lower()):
+                entry = folder / "index.html"
+                if folder.is_symlink() or not folder.is_dir() or entry.is_symlink() or not entry.is_file():
+                    continue
+                if folder.resolve() in registered_paths:
+                    continue
+                staging_builds.append({
+                    "name": folder.name,
+                    "url": f"/output/staging/{quote(folder.name, safe='')}/index.html",
+                })
     else:
         total_row = db.fetchone("SELECT COUNT(*) AS cnt FROM websites WHERE user_id = ?", (effective_id,))
         total = total_row["cnt"] if total_row else 0
@@ -2759,7 +2850,10 @@ async def list_my_websites(
             f"SELECT {WEBSITE_LIST_COLUMNS} FROM websites WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
             (effective_id, limit, offset),
         ) or []
-    return {"items": items, "total": total, "page": page, "pages": max(1, -(-total // limit))}
+    response = {"items": items, "total": total, "page": page, "pages": max(1, -(-total // limit))}
+    if has_global_website_access(current_user):
+        response["staging_builds"] = staging_builds
+    return response
 
 
 @router.get("")

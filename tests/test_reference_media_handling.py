@@ -262,3 +262,151 @@ NAVIGATION (use exactly these items in this order): Home | Services | Contact
     assert 'id="booking-form"' not in out
     assert 'href="#booknow"' not in out
     assert 'href="#order-form"' not in out
+
+
+def test_normalizes_address_and_embedded_map():
+    prompt = "WEBSITE NAME: Example\nBusiness Location: 12 Main Street, Chennai\n"
+    html = '<html><body><address>Incorrect City</address><iframe src="https://www.google.com/maps/embed?pb=incorrect"></iframe></body></html>'
+
+    out = _enforce_generated_html_spec(html, prompt)
+
+    assert '<address>12 Main Street, Chennai</address>' in out
+    assert 'maps?q=12+Main+Street%2C+Chennai&output=embed' in out
+    assert 'incorrect' not in out.lower()
+
+
+def test_reference_images_are_matched_to_description():
+    from agents.wb_websitebuilder import _matching_reference_image
+
+    images = ["https://example.com/kids-eyeglasses.png", "https://example.com/women-eyeglasses.png"]
+    assert _matching_reference_image('<img alt="Women eyeglasses">', images) == images[1]
+    assert _matching_reference_image('<img alt="Organic vegetables">', images) is None
+
+
+def test_generated_mobile_navigation_opens_with_visible_icon():
+    import pathlib
+    import pytest
+    from agents.wb_websitebuilder import _ensure_responsive_css
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    markup = '''<!doctype html><html><head><style>
+      .navbar-container { display:flex; }
+      .hamburger { display:none; }
+      nav ul { display:flex; }
+      @media(max-width:991px) { nav ul { display:none; } .hamburger { display:block; } }
+    </style></head><body><header><div class="navbar-container">
+      <a href="#home">Brand</a><nav id="navbar"><ul><li><a href="#home">Home</a></li></ul></nav>
+      <button class="hamburger" aria-controls="navbar" aria-expanded="false"><span></span><span></span><span></span></button>
+    </div></header><main id="home">Content</main><script>
+      const button = document.querySelector('.hamburger');
+      const menu = document.getElementById('navbar');
+      button.addEventListener('click', () => {
+        const open = menu.classList.toggle('open');
+        button.setAttribute('aria-expanded', String(open));
+      });
+    </script></body></html>'''
+    with playwright.sync_playwright() as runtime:
+        if not pathlib.Path(runtime.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = runtime.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_content(_ensure_responsive_css(markup))
+            page.add_style_tag(content='@media(max-width:640px){nav{position:relative!important}}')
+            button, menu = page.locator(".hamburger"), page.locator("#navbar")
+            assert button.is_visible() and button.locator("span:visible").count() == 3
+            assert not menu.is_visible()
+            button.click()
+            assert menu.is_visible() and menu.locator("a").first.is_visible()
+            assert button.get_attribute("aria-expanded") == "true"
+            button.click()
+            assert not menu.is_visible()
+            page.set_viewport_size({"width": 800, "height": 844})
+            button.click()
+            assert menu.is_visible() and menu.locator("a").first.is_visible()
+            button.click()
+            page.set_viewport_size({"width": 1280, "height": 844})
+            assert menu.is_visible() and not button.is_visible()
+        finally:
+            browser.close()
+
+
+def test_preview_mobile_navigation_is_compact_and_scrollable():
+    import pathlib
+    import pytest
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    dashboard = (pathlib.Path(__file__).resolve().parents[1] / "frontend/dashboard.js").read_text()
+    inject = dashboard.split("function _injectResponsiveEnhancements(doc) {", 1)[1].split(
+        "\nfunction stagingRefresh()", 1
+    )[0]
+    inject = "function _injectResponsiveEnhancements(doc) {" + inject
+    links = "".join(f'<li><a href="#item-{index}">Item {index}</a></li>' for index in range(20))
+
+    with playwright.sync_playwright() as runtime:
+        if not pathlib.Path(runtime.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = runtime.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            for viewport in ({"width": 390, "height": 600}, {"width": 800, "height": 600}):
+                page = browser.new_page(viewport=viewport)
+                page.set_content(f'''<header><div class="navbar-container">
+                  <a href="#home">Brand</a><nav id="navbar"><ul>{links}</ul></nav>
+                  <button class="hamburger" aria-controls="navbar" aria-expanded="false"><span></span><span></span><span></span></button>
+                </div></header><main>Content</main><script>
+                  document.querySelector('.hamburger').onclick = () => {{
+                    const open = document.querySelector('#navbar').classList.toggle('open');
+                    document.querySelector('.hamburger').setAttribute('aria-expanded', String(open));
+                  }};
+                </script>''')
+                page.evaluate(f"({inject})(document)")
+                button, menu = page.locator(".hamburger"), page.locator("#navbar")
+                button.click()
+                bounds = menu.bounding_box()
+                assert bounds["width"] <= 320 and bounds["height"] <= 300
+                assert menu.evaluate("element => element.scrollHeight > element.clientHeight")
+                assert menu.evaluate("element => getComputedStyle(element).backgroundColor") == "rgb(41, 42, 45)"
+                button.click()
+                assert not menu.is_visible()
+                page.close()
+
+            page = browser.new_page(viewport={"width": 390, "height": 600})
+            page.set_content(f'''<nav><button class="hamburger">Menu</button>
+              <ul class="nav-links">{links}</ul></nav><main>Content</main>''')
+            page.evaluate(f"({inject})(document)")
+            button, menu = page.locator(".hamburger"), page.locator(".nav-links")
+            button.click()
+            bounds = menu.bounding_box()
+            assert bounds["width"] <= 320 and bounds["height"] <= 300
+            assert menu.evaluate("element => element.scrollHeight > element.clientHeight")
+            assert button.get_attribute("aria-expanded") == "true"
+            assert menu.locator("a").first.evaluate("element => getComputedStyle(element).color") == "rgb(255, 255, 255)"
+            button.click()
+            assert not menu.is_visible() and button.get_attribute("aria-expanded") == "false"
+        finally:
+            browser.close()
+
+
+def test_generated_images_and_brand_labels_are_not_corrupted(monkeypatch, tmp_path):
+  from types import SimpleNamespace
+  from agents import wb_websitebuilder
+  from agents.crew import settings
+
+  generated = '''<html><head><title>Example</title><script src="https://example.com/icons.js"></script></head>
+  <body><a class="logo"><img src="https://example.com/preview.png" alt="Example Logo"></a>
+  <nav><a href="#lens-brands">Lens Brands</a></nav><h1>Example</h1>
+  <img src="https://images.unsplash.com/photo-example" alt="Organic vegetables" loading="lazy" width="350" />
+  </body></html>'''
+  monkeypatch.setenv("OUTPUT_DIR", str(tmp_path))
+  monkeypatch.setattr(settings, "OPENAI_API_KEY", "test-key")
+  monkeypatch.setattr(wb_websitebuilder, "create_website_crew", lambda **kwargs: SimpleNamespace(kickoff=lambda **kwargs: generated))
+
+  result = wb_websitebuilder.build_website("WEBSITE NAME: Example", project_name="Example")
+  html = (tmp_path / "staging" / "example" / "index.html").read_text(encoding="utf-8")
+
+  assert not result.get("fallback", False)
+  assert '<a href="#lens-brands">Lens Brands</a>' in html
+  assert "preview.png" not in html
+  assert "Organic vegetables" not in html
+  assert 'loading="lazy"' not in html
+  assert 'src="https://example.com/icons.js"' in html

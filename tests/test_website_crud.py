@@ -77,6 +77,82 @@ def test_update_website_nothing_to_update(client, verified_user):
     assert "Nothing" in r.json().get("message", "")
 
 
+def test_theme_update_changes_staged_css_without_regenerating_content(client, verified_user, _in_memory_db, tmp_path, monkeypatch):
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    site_dir = tmp_path / "staging" / "theme-site"
+    site_dir.mkdir(parents=True)
+    html = '<html><head><link rel="stylesheet" href="main.css"></head><body><h1>Keep this content</h1></body></html>'
+    (site_dir / "index.html").write_text(html, encoding="utf-8")
+    (site_dir / "main.css").write_text(':root { --primary: red; } .card { background: white; }', encoding="utf-8")
+    website_id = str(uuid.uuid4())
+    _in_memory_db.execute(
+        "INSERT INTO websites (website_id, user_id, name, theme, local_path) VALUES (?, ?, ?, ?, ?)",
+        (website_id, verified_user["user_id"], "Theme Site", "dark", str(site_dir)),
+    )
+
+    response = client.patch(f"/api/v1/websites/{website_id}", json={"theme": "dark"}, headers=AUTH_HEADER(verified_user["token"]))
+    assert response.status_code == 200 and response.json()["theme_applied"] is True
+    dark_css = (site_dir / "main.css").read_text(encoding="utf-8")
+    updated_html = (site_dir / "index.html").read_text(encoding="utf-8")
+    assert "--primary: #7c3aed" in dark_css
+    assert "background: #1e293b" in dark_css
+    assert '<h1>Keep this content</h1>' in updated_html
+    assert updated_html.count('id="wb-theme-updates"') == 1
+
+    import shutil
+    import subprocess
+
+    if shutil.which("node"):
+        script = r'''
+const { JSDOM } = require('jsdom');
+const html = require('fs').readFileSync(0, 'utf8');
+let channel;
+const dom = new JSDOM(html, {
+    url: 'https://example.test/output/staging/theme-site/index.html',
+    runScripts: 'dangerously',
+    beforeParse(window) {
+        window.BroadcastChannel = class { constructor(name) { this.name = name; channel = this; } };
+    }
+});
+if (!channel || !channel.name.startsWith('wb-theme-')) throw Error('missing theme listener');
+channel.onmessage({data: {theme: 'dark'}});
+if (!dom.window.document.querySelector('link').href.includes('wb_theme=')) throw Error('stylesheet was not refreshed');
+'''
+        subprocess.run([shutil.which("node"), "-e", script], input=updated_html, text=True, check=True)
+
+    response = client.patch(f"/api/v1/websites/{website_id}", json={"theme": "ecommerce"}, headers=AUTH_HEADER(verified_user["token"]))
+    assert response.status_code == 200
+    light_css = (site_dir / "main.css").read_text(encoding="utf-8")
+    assert "--primary: #dd6b20" in light_css
+    assert "background: #1e293b" not in light_css
+    assert light_css.count("wb-theme-start") == 1
+    assert (site_dir / "index.html").read_text(encoding="utf-8") == updated_html
+
+
+def test_theme_update_rejects_unsupported_and_unauthorized_sites(client, verified_user, _in_memory_db, tmp_path, monkeypatch):
+    from config.settings import settings
+    from services.auth_service import create_access_token
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    site_dir = tmp_path / "staging" / "unsupported"
+    site_dir.mkdir(parents=True)
+    (site_dir / "index.html").write_text('<html><head><link rel="stylesheet" href="main.css"></head><body>Keep</body></html>', encoding="utf-8")
+    (site_dir / "main.css").write_text('body { color: red; }', encoding="utf-8")
+    website_id = str(uuid.uuid4())
+    _in_memory_db.execute(
+        "INSERT INTO websites (website_id, user_id, name, theme, local_path) VALUES (?, ?, ?, ?, ?)",
+        (website_id, verified_user["user_id"], "Unsupported", "modern", str(site_dir)),
+    )
+    other_token = create_access_token(str(uuid.uuid4()), "other@example.com", role="app_user")
+    assert client.patch(f"/api/v1/websites/{website_id}", json={"theme": "dark"}, headers=AUTH_HEADER(other_token)).status_code == 404
+    assert client.patch(f"/api/v1/websites/{website_id}", json={"theme": "dark"}, headers=AUTH_HEADER(verified_user["token"])).status_code == 409
+    assert client.patch(f"/api/v1/websites/{website_id}", json={"theme": "unknown"}, headers=AUTH_HEADER(verified_user["token"])).status_code == 400
+    assert _in_memory_db.fetchone("SELECT theme FROM websites WHERE website_id = ?", (website_id,))["theme"] == "modern"
+    assert (site_dir / "main.css").read_text(encoding="utf-8") == 'body { color: red; }'
+
+
 def test_delete_website(client, verified_user):
     wid = _create_site(client, verified_user)
     r = client.delete(
@@ -150,3 +226,32 @@ def test_allowlisted_email_can_access_other_users_websites(client, _in_memory_db
     listing = client.get("/api/v1/websites/my", headers=AUTH_HEADER(token))
     assert listing.status_code == 200
     assert any(item["website_id"] == website_id for item in listing.json().get("items", []))
+
+
+def test_staging_build_inventory_is_global_only(client, verified_user, _in_memory_db, tmp_path, monkeypatch):
+    from config.settings import settings
+    from services.auth_service import create_access_token
+
+    monkeypatch.setattr(settings, "OUTPUT_DIR", str(tmp_path))
+    staging = tmp_path / "staging"
+    for folder in ("current", "older build", "another-owner"):
+        (staging / folder).mkdir(parents=True)
+        (staging / folder / "index.html").write_text("<html></html>", encoding="utf-8")
+    (staging / "not-a-website").mkdir()
+    (staging / "linked").symlink_to(staging / "older build", target_is_directory=True)
+    _in_memory_db.execute(
+        "INSERT INTO websites (website_id, user_id, name, local_path) VALUES (?, ?, ?, ?)",
+        (str(uuid.uuid4()), verified_user["user_id"], "Current", str(staging / "current")),
+    )
+
+    normal = client.get("/api/v1/websites/my", headers=AUTH_HEADER(verified_user["token"]))
+    assert normal.status_code == 200
+    assert "staging_builds" not in normal.json()
+
+    for role, email in (("app_user", "sayeesaran.s@gmail.com"), ("superuser", "admin@example.com")):
+        token = create_access_token(str(uuid.uuid4()), email, role=role)
+        response = client.get("/api/v1/websites/my", headers=AUTH_HEADER(token))
+        assert response.status_code == 200
+        builds = response.json()["staging_builds"]
+        assert {build["name"] for build in builds} == {"older build", "another-owner"}
+        assert next(build["url"] for build in builds if build["name"] == "older build") == "/output/staging/older%20build/index.html"

@@ -3,6 +3,10 @@ Theme engine — defines all built-in themes and renders multi-page websites.
 Each theme supplies a CSS token set and a base HTML shell.
 """
 from typing import Dict, Any, List, Optional
+import re
+from urllib.parse import quote_plus
+
+import tinycss2
 
 # ── Theme registry ─────────────────────────────────────────────────────────────
 
@@ -258,6 +262,52 @@ THEMES: Dict[str, Dict[str, Any]] = {
 
 
 # ── CSS generator ──────────────────────────────────────────────────────────────
+
+def apply_theme_to_css(css: str, theme_key: str) -> Optional[str]:
+  if theme_key not in THEMES:
+    raise ValueError("Unknown theme")
+  rules = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
+  has_tokens = any(
+    rule.type == "qualified-rule"
+    and tinycss2.serialize(rule.prelude).strip() == ":root"
+    and any(
+      declaration.type == "declaration" and declaration.name == "--primary"
+      for declaration in tinycss2.parse_declaration_list(rule.content, skip_comments=True, skip_whitespace=True)
+    )
+    for rule in rules
+  )
+  if not has_tokens:
+    return None
+
+  theme = THEMES[theme_key]
+  css = re.sub(r"/\* wb-theme-fonts \*/\s*@import[^;]*;\s*", "", css)
+  css = re.sub(r"\n?/\* wb-theme-start \*/.*?/\* wb-theme-end \*/\s*", "\n", css, flags=re.S)
+  fonts = []
+  for key in ("font_heading", "font_body"):
+    family = theme[key].split(",", 1)[0].strip().strip("'\"")
+    if family.lower() not in {"serif", "sans-serif", "monospace", "georgia"} and family not in fonts:
+      fonts.append(family)
+  font_import = ""
+  if fonts:
+    families = "&".join(f"family={quote_plus(family)}" for family in fonts)
+    font_import = f"/* wb-theme-fonts */\n@import url('https://fonts.googleapis.com/css2?{families}&display=swap');\n"
+  tokens = {
+    "primary": theme["primary"], "secondary": theme["secondary"], "accent": theme["accent"],
+    "bg": theme["bg"], "text": theme["text"], "radius": theme["radius"],
+    "border-radius": theme["radius"], "shadow": theme["shadow"],
+    "gradient": theme["gradient"], "hero-gradient": theme["gradient"],
+    "font-heading": theme["font_heading"], "font-body": theme["font_body"],
+  }
+  declarations = "\n".join(f"  --{name}: {value};" for name, value in tokens.items())
+  surface = ""
+  if theme_key == "dark":
+    surface = "\nmain > section:not(#hero):not(.hero), main .card { background: #1e293b; color: var(--text); }"
+  return (
+    font_import + css.rstrip() + "\n\n/* wb-theme-start */\n:root {\n" + declarations
+    + "\n}\nbutton:hover, button:focus-visible { background-color: var(--accent); filter: brightness(.9); }"
+    + surface + "\n/* wb-theme-end */\n"
+  )
+
 
 def build_theme_css(theme_key: str, custom_overrides: Optional[str] = None) -> str:
     t = THEMES.get(theme_key, THEMES["modern"])

@@ -42,7 +42,7 @@ theme_agent = Agent(
     CODE STANDARDS:
     - Semantic HTML5, CSS custom properties (--primary, --secondary, etc.) mapped from THEME_SPEC
     - CSS Grid / Flexbox layout, vanilla JS only
-    - Every image uses: <img src="https://picsum.photos/seed/KEYWORD/1200/800" loading="lazy" alt="..."> and replaces KEYWORD with a short relevant word for the section (e.g. "laboratory", "medical", "salon", "food").
+    - Use supplied reference image URLs only when the image matches the section and alt text. Omit an image if its subject cannot be established; do not use random placeholder images.
     - CRITICAL — BRAND IDENTITY: The WEBSITE NAME given in the build spec is the ONLY brand name you may use. NEVER invent a new brand, company, or product name. Use the exact business name verbatim in the <title>, navbar, and hero heading.
     - Navbar: logo (business name), nav links, sticky on scroll
     - Hero: full-width gradient background, H1 business name, tagline, two CTA buttons
@@ -50,7 +50,7 @@ theme_agent = Agent(
     - Contact section: address, phone, email, opening hours, Google Maps embed iframe
     - Booking form: name, email, phone, service dropdown, date picker, time slot, instructions,
       JS booking reference on submit (prefix + Date.now())
-    - Testimonials: 3 cards with star rating, name, city, review text
+    - Testimonials: include only genuine reviews supplied in the requirements; never invent reviews
     - Footer: address, social icons, newsletter input, copyright (auto year via JS)
     - Mobile responsive with hamburger menu, smooth scroll, hover transitions, scroll-reveal
     - Output: ONE complete valid HTML file — all CSS in <style>, all JS in <script>

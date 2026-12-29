@@ -628,11 +628,12 @@ def _build_enrichment_section(
             f"social icon buttons in the footer."
         )
 
-    # Hero image — use first real scraped image if available, else Unsplash
+    # Hero imagery must reflect the business rather than an arbitrary reference preview.
     if scraped_images:
         lines.append(
-            f"\nHero background image: {scraped_images[0]}\n"
-            "Use this real image as the hero section background (CSS background-image)."
+            "\nChoose a hero image from the supplied reference images only if its subject "
+            "clearly matches the business; otherwise omit the image. Never use a reference "
+            "site preview or logo as the business logo."
         )
     else:
         niche_kw = (cats[0] if cats else site_name).lower().replace(" ", "-")
